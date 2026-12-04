@@ -128,6 +128,10 @@ final class MailPilotAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         checkItem.target = self
         menu.addItem(checkItem)
 
+        let previewNotchItem = NSMenuItem(title: "预览刘海验证码", action: #selector(handleMenuBarPreviewNotch), keyEquivalent: "")
+        previewNotchItem.target = self
+        menu.addItem(previewNotchItem)
+
         let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(handleMenuBarSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -253,6 +257,14 @@ final class MailPilotAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         onMenuBarCheckMail?()
     }
 
+    @MainActor @objc private func handleMenuBarPreviewNotch() {
+        if let viewModel = boundViewModel {
+            viewModel.previewNotchVerificationCode()
+        } else {
+            NotchOTPController.shared.showPreview()
+        }
+    }
+
     @MainActor @objc private func handleMenuBarSettings() {
         guard let viewModel = boundViewModel else { return }
         viewModel.showSettings = true
@@ -376,6 +388,7 @@ final class MailPilotAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
             isQuitting = true
             closeInterceptor?.isQuitting = true
             removePopoverOutsideClickMonitor()
+            NotchOTPController.shared.dismissImmediately()
             NotificationCenter.default.removeObserver(self, name: NSWindow.didEndSheetNotification, object: nil)
         }
         return .terminateNow

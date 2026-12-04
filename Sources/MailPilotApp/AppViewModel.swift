@@ -313,6 +313,19 @@ final class AppViewModel: ObservableObject {
     @Published var notificationsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: Self.notificationsEnabledKey)
+            if notificationsEnabled && !oldValue && !notchOTPEnabled {
+                seedInitialRowIDWatermark()
+            }
+        }
+    }
+    @Published var notchOTPEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(notchOTPEnabled, forKey: Self.notchOTPEnabledKey)
+            if !notchOTPEnabled {
+                NotchOTPController.shared.dismiss()
+            } else if !oldValue && !notificationsEnabled {
+                seedInitialRowIDWatermark()
+            }
         }
     }
     @Published var notificationAuthStatusText: String = "检测中..."
@@ -395,6 +408,7 @@ final class AppViewModel: ObservableObject {
     private static let maxRecentBodyCacheEntries = 8
     private static let maxCacheableBodyBytes = 2 * 1024 * 1024
     private static let notificationsEnabledKey = "MailPilot.NotificationsEnabled.v1"
+    private static let notchOTPEnabledKey = "MailPilot.NotchOTPEnabled.v1"
     private static let showMenuBarExtraKey = "MailPilot.ShowMenuBarExtra.v1"
     private static let blockRemoteImagesKey = "MailPilot.BlockRemoteImages.v1"
     private static let tagSettingsStorageKey = "MailPilot.TagSettings.v1"
@@ -412,6 +426,11 @@ final class AppViewModel: ObservableObject {
             self.notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsEnabledKey)
         } else {
             self.notificationsEnabled = true
+        }
+        if UserDefaults.standard.object(forKey: Self.notchOTPEnabledKey) != nil {
+            self.notchOTPEnabled = UserDefaults.standard.bool(forKey: Self.notchOTPEnabledKey)
+        } else {
+            self.notchOTPEnabled = true
         }
         if UserDefaults.standard.object(forKey: Self.showMenuBarExtraKey) != nil {
             self.showMenuBarExtra = UserDefaults.standard.bool(forKey: Self.showMenuBarExtraKey)
@@ -445,6 +464,14 @@ final class AppViewModel: ObservableObject {
                 self?.jumpToMessage(rowID: rowID)
             }
         }
+        NotchOTPController.shared.bindHandlers(
+            onCopyCode: { [weak self] code, messageID in
+                self?.copyVerificationCode(code, messageID: messageID) ?? false
+            },
+            onOpenMessage: { [weak self] messageID in
+                self?.openMessageFromMenuBar(messageID)
+            }
+        )
         ai.startInitialLoads()
         requestNotificationPermissionOnLaunch()
         connectToNativeMail()
@@ -937,14 +964,24 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func copyVerificationCode(_ code: String, messageID: Int64) {
+    @discardableResult
+    func copyVerificationCode(_ code: String, messageID: Int64) -> Bool {
         NSPasteboard.general.clearContents()
         guard NSPasteboard.general.setString(code, forType: .string) else {
             showMenuBarCopyFeedback("复制失败，请重试", messageID: messageID, isError: true)
-            return
+            return false
         }
         showMenuBarCopyFeedback("已复制验证码 \(code)", messageID: messageID, isError: false)
         markVerificationMessageReadIfNeeded(rowID: messageID, copiedCode: code)
+        return true
+    }
+
+    func previewNotchVerificationCode() {
+        NotchOTPController.shared.showPreview(
+            code: "842916",
+            sender: "GitHub",
+            subject: "您的登录验证码 · 点击一键复制"
+        )
     }
 
     private func markVerificationMessageReadIfNeeded(rowID: Int64, copiedCode: String) {

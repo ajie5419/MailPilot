@@ -13,6 +13,7 @@ extension AppViewModel {
             // immediately reconcile the menu bar unread preview state.
             if isRead {
                 applyOptimisticMenuBarPreviewMutation(updatedMessage: nil, removedRowID: rowID)
+                NotchOTPController.shared.dismissIfNotRecentlyCopied(messageID: rowID)
             }
             if showMenuBarExtra {
                 refreshMenuBarUnreadPreview()
@@ -44,6 +45,7 @@ extension AppViewModel {
         adjustLocalUnreadCount(for: old, delta: isRead ? -1 : 1, forceInbox: forceInbox)
         if isRead {
             notificationManager.removeDeliveredNotification(for: rowID)
+            NotchOTPController.shared.dismissIfNotRecentlyCopied(messageID: rowID)
         }
     }
 
@@ -137,6 +139,7 @@ extension AppViewModel {
         if menuBarRecentVerificationCode?.messageID == rowID {
             menuBarRecentVerificationCode = nil
         }
+        NotchOTPController.shared.dismiss(messageID: rowID)
         let wasPinnedJump = (pinnedJumpMessageID == rowID)
         if wasPinnedJump {
             pinnedJumpMessageID = nil
@@ -248,6 +251,12 @@ extension AppViewModel {
         let nextState = !message.isRead
         let token = beginReadOverride(rowID: message.id, isRead: nextState)
         updateLocalReadState(rowID: message.id, isRead: nextState)
+        if !nextState {
+            // Keep `notifiedMessageIDs` marked so WAL echo does not double-fire a desktop banner,
+            // while surfacing the Notch OTP HUD immediately if this message carries a verification code.
+            notifiedMessageIDs.insert(message.id)
+            surfaceNotchOTPForMarkedUnread(message)
+        }
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -257,6 +266,9 @@ extension AppViewModel {
                 self.finishReadOverride(rowID: message.id, token: token, succeeded: true, fallbackIsRead: message.isRead)
                 self.refreshNow()
             } catch {
+                if !nextState {
+                    NotchOTPController.shared.dismiss(messageID: message.id)
+                }
                 self.finishReadOverride(rowID: message.id, token: token, succeeded: false, fallbackIsRead: message.isRead)
                 self.showToast(error.localizedDescription)
             }
@@ -306,6 +318,10 @@ extension AppViewModel {
             let token = beginReadOverride(rowID: msg.id, isRead: isRead)
             opTokens.append((id: msg.id, previousRead: msg.isRead, token: token))
             updateLocalReadState(rowID: msg.id, isRead: isRead)
+            if !isRead && targets.count <= 3 {
+                notifiedMessageIDs.insert(msg.id)
+                surfaceNotchOTPForMarkedUnread(msg)
+            }
         }
         Task { [weak self] in
             guard let self else { return }
@@ -317,6 +333,9 @@ extension AppViewModel {
                     self.finishReadOverride(rowID: item.id, token: item.token, succeeded: true, fallbackIsRead: item.previousRead)
                 } catch {
                     failed += 1
+                    if !isRead {
+                        NotchOTPController.shared.dismiss(messageID: item.id)
+                    }
                     self.finishReadOverride(rowID: item.id, token: item.token, succeeded: false, fallbackIsRead: item.previousRead)
                 }
             }

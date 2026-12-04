@@ -214,6 +214,39 @@ struct SettingsView: View {
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
+                    Toggle(isOn: $viewModel.notchOTPEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("收到验证码时在刘海屏内直接显示")
+                                .font(.callout.weight(.medium))
+                            Text("无需切换当前窗口，直接在顶部刘海区域展开验证码，点击复制并自动标记已读（无刘海显示器自动切换为顶部胶囊）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider()
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("刘海验证码实时预览")
+                                .font(.callout)
+                            Text("支持悬停暂停倒计时、多条验证码切换，复制时不会抢占当前浏览器焦点")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("预览刘海弹窗") {
+                            viewModel.previewNotchVerificationCode()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 14) {
                     Toggle(isOn: $viewModel.notificationsEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("由 MailPilot 弹出新邮件桌面横幅")
@@ -312,36 +345,63 @@ struct SettingsView: View {
                 endRadius: 240
             )
 
-            VStack(spacing: 14) {
-                // Mini macOS Menu Bar Preview Strip
-                HStack(spacing: 8) {
-                    Circle().fill(Color.white.opacity(0.22)).frame(width: 6, height: 6)
-                    Text("macOS 菜单栏预览")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.62))
-                    Spacer()
+            VStack(spacing: 12) {
+                // Mini macOS Menu Bar + Live Notch OTP Island Preview Strip
+                ZStack(alignment: .top) {
+                    HStack(spacing: 8) {
+                        Circle().fill(Color.white.opacity(0.22)).frame(width: 6, height: 6)
+                        Text("macOS 菜单栏与刘海预览")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                        Spacer()
 
-                    HStack(spacing: 5) {
-                        Image(nsImage: CraneTemplateIconRenderer.menuBarIcon())
-                            .renderingMode(.template)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(height: 12)
-                            .foregroundStyle(.white)
-                        if viewModel.totalInboxUnreadCount > 0 {
-                            Text("\(viewModel.totalInboxUnreadCount)")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        HStack(spacing: 5) {
+                            Image(nsImage: CraneTemplateIconRenderer.menuBarIcon())
+                                .renderingMode(.template)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(height: 12)
                                 .foregroundStyle(.white)
+                            if viewModel.totalInboxUnreadCount > 0 {
+                                Text("\(viewModel.totalInboxUnreadCount)")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white)
+                            }
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(viewModel.showMenuBarExtra ? 0.18 : 0.06), in: Capsule())
+                        .opacity(viewModel.showMenuBarExtra ? 1.0 : 0.35)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(viewModel.showMenuBarExtra ? 0.18 : 0.06), in: Capsule())
-                    .opacity(viewModel.showMenuBarExtra ? 1.0 : 0.35)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                    // Miniature Notch OTP Island emerging from top center
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(BrandPalette.coralAmber)
+                        Text("842916")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .tracking(0.8)
+                            .foregroundStyle(.white)
+                        Text("复制")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(BrandPalette.coralButtonGradient, in: Capsule())
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(
+                        NotchIslandShape(topEarRadius: 8, bottomCornerRadius: 12)
+                            .fill(Color.black)
+                    )
+                    .shadow(color: Color.black.opacity(0.40), radius: 8, y: 4)
+                    .opacity(viewModel.notchOTPEnabled ? 1.0 : 0.36)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                 // Realistic macOS Frosted Notification Banner Preview
                 HStack(spacing: 12) {
