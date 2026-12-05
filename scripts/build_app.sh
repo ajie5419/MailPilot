@@ -49,6 +49,7 @@ echo "Compiling ${APP_NAME} ${APP_VERSION} (build ${BUILD_VERSION}) with swiftc.
 cd "$ROOT_DIR"
 swiftc \
   -O \
+  -warnings-as-errors \
   -parse-as-library \
   -target arm64-apple-macosx14.0 \
   -module-cache-path "$MODULE_CACHE" \

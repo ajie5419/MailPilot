@@ -20,6 +20,9 @@ jobs:
       - name: Verify Swift toolchain
         run: swiftc --version
 
+      - name: Run static lint and strict warning checks
+        run: ./scripts/lint.sh
+
       - name: Run standalone core & ChatGPT test suites
         run: ./scripts/run_tests.sh
 

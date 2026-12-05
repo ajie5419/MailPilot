@@ -50,6 +50,27 @@ if [[ "$REPO" != "$TOPLEVEL" ]]; then
   exit 1
 fi
 
+# Enforce that MAILPILOT_SYNC_LOG cannot create an untracked file inside the repo that would block future syncs.
+if [[ -n "$LOG_FILE" ]]; then
+  LOG_DIR_RAW="$(dirname "$LOG_FILE")"
+  if [[ "$LOG_FILE" == /* ]]; then
+    LOG_ABS="$LOG_FILE"
+  else
+    LOG_ABS="$(pwd -P)/$LOG_FILE"
+  fi
+  if [[ -d "$LOG_DIR_RAW" ]]; then
+    LOG_ABS="$(cd "$LOG_DIR_RAW" && pwd -P)/$(basename "$LOG_FILE")"
+  fi
+  if [[ "$LOG_ABS" == "$REPO"/* ]]; then
+    LOG_REL="${LOG_ABS#"$REPO"/}"
+    if ! git -C "$REPO" check-ignore -q -- "$LOG_REL"; then
+      printf '[%s] ERROR: MAILPILOT_SYNC_LOG (%s) is inside repo and not gitignored; move it outside %s\n' \
+        "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$LOG_ABS" "$REPO" >&2
+      exit 1
+    fi
+  fi
+fi
+
 RAW_GIT_DIR="$(git -C "$REPO" rev-parse --git-dir 2>/dev/null)" || {
   log_err "failed to resolve git-dir for $REPO"
   exit 1
