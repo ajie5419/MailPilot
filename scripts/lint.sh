@@ -35,13 +35,10 @@ if [[ -n "$OTHER_RW" ]]; then
   fail "Only BodySearchIndex.swift may open a read-write SQLite database in Sources/."
 fi
 
-echo "[3/7] Checking ChatGPT protocol safety (no store: true, loopback OAuth callback)..."
-if grep -rnE 'store\s*[:=]\s*true' Sources/MailPilotCore/ChatGPT*.swift >/dev/null 2>&1; then
-  grep -rnE 'store\s*[:=]\s*true' Sources/MailPilotCore/ChatGPT*.swift >&2
-  fail "ChatGPT subscription requests must keep store: false."
-fi
-if ! grep -q '127.0.0.1' Sources/MailPilotCore/ChatGPTCallbackServer.swift; then
-  fail "ChatGPTCallbackServer.swift must bind strictly to loopback 127.0.0.1."
+echo "[3/7] Checking the OAuth listener's local endpoint..."
+# ChatGPTTests checks the serialized store flag; here check the bind itself.
+if ! grep -Eq '^[[:space:]]*parameters\.requiredLocalEndpoint[[:space:]]*=[[:space:]]*\.hostPort\(host:[[:space:]]*\.ipv4\(\.loopback\),[[:space:]]*port:[[:space:]]*\.any\)' Sources/MailPilotCore/ChatGPTCallbackServer.swift; then
+  fail "The ChatGPT callback listener must bind to IPv4 loopback."
 fi
 
 echo "[4/7] Checking all SF Symbol literals against macOS catalog..."
