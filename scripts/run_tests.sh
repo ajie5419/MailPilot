@@ -3,7 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MODULE_CACHE="${TMPDIR:-/tmp}/mailpilot-clang-module-cache"
-TEST_BIN="${TMPDIR:-/tmp}/mailpilot-core-tests"
+# Concurrent worktrees must never execute another checkout's test binary.
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mailpilot-core-tests.XXXXXX")"
+trap 'rm -rf "$TEST_DIR"' EXIT
+TEST_BIN="$TEST_DIR/runner"
 
 mkdir -p "$MODULE_CACHE"
 cd "$ROOT_DIR"
