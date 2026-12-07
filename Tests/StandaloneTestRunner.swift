@@ -1087,6 +1087,23 @@ struct StandaloneTestRunner {
             "falls back to original text when body contains only a URL"
         )
 
+        let githubActionsEmail = """
+        View results: https://github.com/ajie5419/CalmMouse/actions/runs/47780867579
+
+        Jobs:
+        • Build and Test failed (3 annotations)
+
+        -- 
+        You are receiving this because you are subscribed to this thread.
+        Manage your GitHub Actions notifications: https://github.com/settings/notifications?email_source=notifications&email_token=AGQDU2YROSYZOWHCEI4Y4CL54ZTF7A5CNFSNUACDM5
+        """
+        let cleanedGitHub = TranslationTextCleaner.clean(githubActionsEmail)
+        assertEqual(
+            cleanedGitHub,
+            "Jobs:\n• Build and Test failed (3 annotations)",
+            "GitHub Actions email keeps Jobs list and strips View results, --, subscription footer, and notification URL"
+        )
+
         print("ALL 40 CORE TEST SUITES PASSED")
         try await ChatGPTTests.run()
     }

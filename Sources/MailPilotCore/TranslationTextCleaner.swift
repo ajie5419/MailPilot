@@ -37,7 +37,7 @@ public enum TranslationTextCleaner {
         pattern: #"(?:\(\s*\)|（\s*）|\[\s*\]|<\s*>)"#
     )
     private static let dividerLineRegex = try? NSRegularExpression(
-        pattern: #"^[\s\-_=*~·•|—─━═+:#/\\]{3,}$"#
+        pattern: #"^(?:--|[\s\-_=*~·•|—─━═+:#/\\]{3,})$"#
     )
     private static let punctuationOnlyLineRegex = try? NSRegularExpression(
         pattern: #"^[\s\p{P}\p{S}]+$"#
@@ -47,12 +47,14 @@ public enum TranslationTextCleaner {
         #"^(?:view|open|read)\s+(?:this\s+)?(?:email|message|newsletter)?\s*(?:in\s+(?:your\s+)?(?:web\s+)?browser|online)\b.*$"#,
         #"^(?:having\s+trouble\s+viewing|can'?t\s+(?:see|read)\s+this\s+email)\b.*$"#,
         #"^(?:如(?:果)?无法正常(?:查看|显示)|在浏览器中查看|点击在网页中查看).*$"#,
-        // Standalone unsubscribe / preferences / legal / copyright lines
+        // Standalone unsubscribe / preferences / notification settings / legal / copyright lines
         #"^(?:click\s+here\s+to\s+)?(?:unsubscribe|opt[\s-]?out|manage\s+(?:your\s+)?(?:email\s+)?preferences|update\s+(?:your\s+)?preferences)(?:\s+from\s+this\s+list)?\.?$"#,
+        #"^(?:manage|update|change)\s+(?:your\s+)?(?:[A-Za-z0-9._-]+\s+){0,4}(?:notification|email|subscription)s?(?:\s+settings|\s+preferences)?\b.*$"#,
         #"^(?:退订|取消订阅|退订此邮件|管理邮件偏好|不再接收此类邮件)[。！!]?$"#,
+        #"^(?:管理|更改|修改)(?:您的|你的)?[^\n]{0,24}(?:通知|订阅|邮件偏好).*$"#,
         #"^(?:©|copyright\s*(?:©)?)\s*\d{4}\b.*$"#,
         #"^all\s+rights\s+reserved\.?$"#,
-        #"^(?:you\s+(?:are\s+receiving|received)\s+this\s+(?:email|message)\s+because)\b.*$"#,
+        #"^(?:you\s+(?:are\s+receiving|received)\s+this(?:\s+(?:email|message|notification))?\s+because)\b.*$"#,
         #"^(?:this\s+(?:is\s+an\s+)?automated\s+(?:email|message)|please\s+do\s+not\s+reply\s+to\s+this\s+(?:email|message)).*$"#,
         #"^(?:此邮件由系统自动发送|请勿直接回复此邮件|您收到此邮件是因为).*$"#,
         #"^(?:sent\s+to\s+(?:\[EMAIL\]|\S+@\S+)|follow\s+us\s+on\b).*$"#
@@ -95,21 +97,23 @@ public enum TranslationTextCleaner {
             result = String(result.unicodeScalars.filter { !invisibleScalars.contains($0) })
         }
 
-        result = replacing(markdownImageRegex, in: result, with: "")
-        result = replacing(markdownLinkRegex, in: result, with: "$1")
-        result = replacing(angleBracketURLRegex, in: result, with: "")
-        result = replacing(parenURLRegex, in: result, with: "")
-        result = replacing(squareBracketURLRegex, in: result, with: "")
-        result = stripBareURLs(in: result)
-        result = replacing(emptyWrapperRegex, in: result, with: "")
-
         let rawLines = result.components(separatedBy: "\n")
         var keptLines: [String] = []
         keptLines.reserveCapacity(rawLines.count)
         var emptyRun = 0
 
         for rawLine in rawLines {
-            var line = replacing(multiSpaceRegex, in: rawLine, with: " ")
+            var line = replacing(markdownImageRegex, in: rawLine, with: "")
+            line = replacing(markdownLinkRegex, in: line, with: "$1")
+            let beforeURLStrip = line
+            line = replacing(angleBracketURLRegex, in: line, with: "")
+            line = replacing(parenURLRegex, in: line, with: "")
+            line = replacing(squareBracketURLRegex, in: line, with: "")
+            line = stripBareURLs(in: line)
+            let strippedRawURL = line != beforeURLStrip
+            line = replacing(emptyWrapperRegex, in: line, with: "")
+
+            line = replacing(multiSpaceRegex, in: line, with: " ")
                 .trimmingCharacters(in: .whitespaces)
             line = trimOrphanTrailingSeparator(line)
 
@@ -118,6 +122,9 @@ public enum TranslationTextCleaner {
                 if emptyRun <= 1 && !keptLines.isEmpty {
                     keptLines.append("")
                 }
+                continue
+            }
+            if strippedRawURL && isDanglingURLLabelLine(line) {
                 continue
             }
             if isNoiseLine(line) {
@@ -211,6 +218,17 @@ public enum TranslationTextCleaner {
             .replacingOccurrences(of: " ?", with: "?")
         // If stripping a URL left a trailing bare colon like "View in browser:", keep text clean for boilerplate check.
         return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Drops short label-only lines left dangling with a trailing colon after their URL was stripped,
+    /// e.g. `"View results: https://..."` -> `"View results:"`, while keeping non-URL headers like `"Jobs:"`.
+    private static func isDanglingURLLabelLine(_ line: String) -> Bool {
+        guard line.count <= 80, line.hasSuffix(":") || line.hasSuffix("：") else {
+            return false
+        }
+        let prefix = line.dropLast()
+        let sentenceTerminators = CharacterSet(charactersIn: ".!?。！？")
+        return prefix.unicodeScalars.allSatisfy { !sentenceTerminators.contains($0) }
     }
 
     private static func isNoiseLine(_ line: String) -> Bool {

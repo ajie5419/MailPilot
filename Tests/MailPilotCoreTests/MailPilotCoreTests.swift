@@ -174,5 +174,17 @@ final class MailPilotCoreTests: XCTestCase {
         XCTAssertFalse(cleaned.contains("https://"))
         XCTAssertFalse(cleaned.contains("Unsubscribe"))
         XCTAssertFalse(cleaned.contains("All rights reserved"))
+
+        let gh = """
+        View results: https://github.com/org/repo/actions/runs/12345
+
+        Jobs:
+        • Build failed (3 annotations)
+
+        -- 
+        You are receiving this because you are subscribed to this thread.
+        Manage your GitHub Actions notifications: https://github.com/settings/notifications?email_token=XYZ
+        """
+        XCTAssertEqual(TranslationTextCleaner.clean(gh), "Jobs:\n• Build failed (3 annotations)")
     }
 }
