@@ -452,7 +452,7 @@ final class AIAssistantController: ObservableObject {
             body: body,
             includeAttachments: false
         )
-        return "\(message.id)|lang:\(target.rawValue)|mask:\(maskSensitiveData ? 1 : 0)|clean:1|v:\(fp)"
+        return "\(message.id)|lang:\(target.rawValue)|mask:\(maskSensitiveData ? 1 : 0)|clean:2|v:\(fp)"
     }
 
     private static func contentFingerprint(
