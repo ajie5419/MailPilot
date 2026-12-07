@@ -1014,6 +1014,12 @@ struct StandaloneTestRunner {
         assertEqual(sqlite3_exec(sigDB, "UPDATE messages SET read = 1 WHERE ROWID = 1;", nil, nil, nil), SQLITE_OK, "mark read")
         let sig3 = try sigReader.fetchChangeSignature()
         assertTrue(sig3 != sig2, "change signature detects read status change")
+        assertEqual(sqlite3_exec(sigDB, "UPDATE messages SET mailbox = 1 WHERE ROWID = 1;", nil, nil, nil), SQLITE_OK, "move read unflagged message between mailboxes")
+        let sig4 = try sigReader.fetchChangeSignature()
+        assertTrue(sig4 != sig3, "change signature detects moving a read, unflagged message between mailboxes")
+        assertEqual(sqlite3_exec(sigDB, "UPDATE labels SET mailbox_id = 2 WHERE message_id = 1 AND mailbox_id = 1;", nil, nil, nil), SQLITE_OK, "swap Gmail label in-place")
+        let sig5 = try sigReader.fetchChangeSignature()
+        assertTrue(sig5 != sig4, "change signature detects in-place Gmail label reassignment without count change")
         sqlite3_close(sigDB)
 
         let quickMsgDir = sigDir.appendingPathComponent("ACC/INBOX.mbox/1/Data/Messages")

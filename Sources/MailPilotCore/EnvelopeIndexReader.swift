@@ -10,7 +10,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         public let messageCount: Int64
         public let unreadCount: Int64
         public let flaggedCount: Int64
+        public let mailboxChecksum: Int64
         public let labelsCount: Int64
+        public let labelsChecksum: Int64
     }
 
     public struct MessagePage: Sendable {
@@ -111,27 +113,61 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             let cols = inspectColumns(db: db, table: "messages")
             let labelTable = inspectLabelTable(db: db)
             let deletedWhere = cols.contains("deleted") ? "WHERE COALESCE(deleted, 0) = 0" : ""
-            let labelsSubquery = labelTable.map { "(SELECT COUNT(*) FROM \($0.tableName))" } ?? "0"
+            // Weight each mailbox assignment by (ROWID & 65535) + 1 so moving a read, unflagged message
+            // between folders—or swapping two messages across folders—invalidates the signature.
+            let mailboxChecksumExpr = cols.contains("mailbox")
+                ? "COALESCE(SUM(COALESCE(mailbox, 0) * ((ROWID & 65535) + 1)), 0)"
+                : "0"
             let sql = """
             SELECT COALESCE(MAX(ROWID), 0),
                    COUNT(*),
                    COALESCE(SUM(CASE WHEN COALESCE(read, 0) = 0 THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN COALESCE(flagged, 0) != 0 THEN 1 ELSE 0 END), 0),
-                   \(labelsSubquery)
+                   \(mailboxChecksumExpr)
             FROM messages
             \(deletedWhere);
             """
             let stmt = try prepareStatement(sql, on: db)
             defer { sqlite3_finalize(stmt) }
-            guard sqlite3_step(stmt) == SQLITE_ROW else {
-                return ChangeSignature(maxRowID: 0, messageCount: 0, unreadCount: 0, flaggedCount: 0, labelsCount: 0)
+            let maxRowID: Int64
+            let messageCount: Int64
+            let unreadCount: Int64
+            let flaggedCount: Int64
+            let mailboxChecksum: Int64
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                maxRowID = sqlite3_column_int64(stmt, 0)
+                messageCount = sqlite3_column_int64(stmt, 1)
+                unreadCount = sqlite3_column_int64(stmt, 2)
+                flaggedCount = sqlite3_column_int64(stmt, 3)
+                mailboxChecksum = sqlite3_column_int64(stmt, 4)
+            } else {
+                maxRowID = 0; messageCount = 0; unreadCount = 0; flaggedCount = 0; mailboxChecksum = 0
             }
+
+            var labelsCount: Int64 = 0
+            var labelsChecksum: Int64 = 0
+            if let labelTable {
+                let labelSQL = """
+                SELECT COUNT(*),
+                       COALESCE(SUM(COALESCE(\(labelTable.mailboxColumn), 0) * ((\(labelTable.messageColumn) & 65535) + 1)), 0)
+                FROM \(labelTable.tableName);
+                """
+                let labelStmt = try prepareStatement(labelSQL, on: db)
+                defer { sqlite3_finalize(labelStmt) }
+                if sqlite3_step(labelStmt) == SQLITE_ROW {
+                    labelsCount = sqlite3_column_int64(labelStmt, 0)
+                    labelsChecksum = sqlite3_column_int64(labelStmt, 1)
+                }
+            }
+
             return ChangeSignature(
-                maxRowID: sqlite3_column_int64(stmt, 0),
-                messageCount: sqlite3_column_int64(stmt, 1),
-                unreadCount: sqlite3_column_int64(stmt, 2),
-                flaggedCount: sqlite3_column_int64(stmt, 3),
-                labelsCount: sqlite3_column_int64(stmt, 4)
+                maxRowID: maxRowID,
+                messageCount: messageCount,
+                unreadCount: unreadCount,
+                flaggedCount: flaggedCount,
+                mailboxChecksum: mailboxChecksum,
+                labelsCount: labelsCount,
+                labelsChecksum: labelsChecksum
             )
         }
     }
