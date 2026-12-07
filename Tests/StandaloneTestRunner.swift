@@ -1041,7 +1041,53 @@ struct StandaloneTestRunner {
         let qMissing = await quickParser.loadVerificationCodeQuick(for: 99999)
         assertEqual(qMissing.loadStatus, .missing, "quick OTP reports .missing when absent")
 
-        print("ALL 39 CORE TEST SUITES PASSED")
+        // 45. TranslationTextCleaner strips URLs, tracking links & footer boilerplate while preserving real content & mask tokens
+        let noisyNewsletter = """
+        View this email in your browser: https://clicks.example.com/view?id=abc123&utm_source=newsletter
+
+        ![Logo](https://cdn.example.com/logo.png)
+        ========================================
+
+        Your order #ORD-9921 ($49.00) has shipped!
+        Track your package [here](https://clicks.example.com/ls/click?upn=u001.very-long-tracking-token-1234567890).
+        Contact [EMAIL] or [PHONE] if you have questions (https://help.example.com/ticket/9921).
+        <https://tracking.example.com/pixel?uid=888>
+
+        ----------------------------------------
+        Unsubscribe | Privacy Policy | Terms of Service
+        © 2026 Example Corp. All rights reserved.
+        Please do not reply to this email.
+        """
+        let cleanedNewsletter = TranslationTextCleaner.clean(noisyNewsletter)
+        assertTrue(cleanedNewsletter.contains("Your order #ORD-9921 ($49.00) has shipped!"), "keeps main body sentence & order/amount")
+        assertTrue(cleanedNewsletter.contains("Track your package here."), "unwraps Markdown link label without URL")
+        assertTrue(cleanedNewsletter.contains("[EMAIL]") && cleanedNewsletter.contains("[PHONE]"), "preserves PrivacyMasker placeholders")
+        assertTrue(!cleanedNewsletter.contains("https://"), "strips all raw and tracking URLs")
+        assertTrue(!cleanedNewsletter.contains("Unsubscribe"), "strips footer nav boilerplate")
+        assertTrue(!cleanedNewsletter.contains("All rights reserved"), "strips copyright footer")
+        assertTrue(!cleanedNewsletter.contains("View this email"), "strips view-in-browser header")
+        assertTrue(!cleanedNewsletter.contains("===="), "strips decorative dividers")
+
+        let urlHeavyPlain = """
+        Order confirmed (https://clicks.example.com/ls/click?upn=u001.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+        View Invoice (https://clicks.example.com/ls/click?upn=u001.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)
+        Manage Subscription (https://clicks.example.com/ls/click?upn=u001.cccccccccccccccccccccccccccccccccccccccccccccccccccc)
+        """
+        let cleanHTML = """
+        <html><body><p>Your invoice #INV-2026 is ready for $19.99.</p><a href="https://clicks.example.com/ls/click?upn=u001.dddddddd">View Invoice</a></body></html>
+        """
+        let preparedFromHTML = TranslationTextCleaner.prepareForTranslation(plainText: urlHeavyPlain, rawHTML: cleanHTML)
+        assertTrue(preparedFromHTML.contains("Your invoice #INV-2026 is ready for $19.99."), "prefers stripped HTML when plainText is URL-heavy")
+        assertTrue(!preparedFromHTML.contains("https://"), "prepared HTML text contains no tracking URLs")
+
+        let onlyURLBody = "https://example.com/only-link"
+        assertEqual(
+            TranslationTextCleaner.prepareForTranslation(plainText: onlyURLBody, rawHTML: nil),
+            onlyURLBody,
+            "falls back to original text when body contains only a URL"
+        )
+
+        print("ALL 40 CORE TEST SUITES PASSED")
         try await ChatGPTTests.run()
     }
 }

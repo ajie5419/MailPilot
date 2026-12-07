@@ -158,4 +158,21 @@ final class MailPilotCoreTests: XCTestCase {
         XCTAssertEqual(prepared.messages.map(\.content), ["mid", "latest"])
         XCTAssertEqual(prepared.droppedCount, 1)
     }
+
+    func testTranslationTextCleanerStripsURLsAndBoilerplate() {
+        let noisy = """
+        View this email in your browser <https://clicks.example.com/v?token=xyz>
+        Your shipment #SHP-100 arrives tomorrow. See [details](https://clicks.example.com/track?id=100).
+        Contact [EMAIL] or [PHONE].
+        Unsubscribe | Privacy Policy | Terms of Service
+        © 2026 Example Inc. All rights reserved.
+        """
+        let cleaned = TranslationTextCleaner.clean(noisy)
+        XCTAssertTrue(cleaned.contains("Your shipment #SHP-100 arrives tomorrow. See details."))
+        XCTAssertTrue(cleaned.contains("[EMAIL]"))
+        XCTAssertTrue(cleaned.contains("[PHONE]"))
+        XCTAssertFalse(cleaned.contains("https://"))
+        XCTAssertFalse(cleaned.contains("Unsubscribe"))
+        XCTAssertFalse(cleaned.contains("All rights reserved"))
+    }
 }

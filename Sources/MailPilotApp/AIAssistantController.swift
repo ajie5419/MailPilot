@@ -31,11 +31,11 @@ enum TranslationTargetLanguage: String, CaseIterable, Identifiable {
         case .auto:
             return "若邮件原文主要为外语，请翻译成自然流畅的简体中文；若原文主要为中文，请翻译成自然地道的英文。"
         case .chinese:
-            return "请将邮件完整翻译成自然流畅的简体中文。"
+            return "请将邮件正文准确翻译成自然流畅的简体中文。"
         case .english:
-            return "请将邮件完整翻译成自然地道的英文。"
+            return "请将邮件正文准确翻译成自然地道的英文。"
         case .japanese:
-            return "请将邮件完整翻译成自然礼貌的日文。"
+            return "请将邮件正文准确翻译成自然礼貌的日文。"
         }
     }
 }
@@ -452,7 +452,7 @@ final class AIAssistantController: ObservableObject {
             body: body,
             includeAttachments: false
         )
-        return "\(message.id)|lang:\(target.rawValue)|mask:\(maskSensitiveData ? 1 : 0)|v:\(fp)"
+        return "\(message.id)|lang:\(target.rawValue)|mask:\(maskSensitiveData ? 1 : 0)|clean:1|v:\(fp)"
     }
 
     private static func contentFingerprint(
@@ -744,16 +744,23 @@ final class AIAssistantController: ObservableObject {
         isInlineSummarizing = true
         inlineSummaryText = ""
 
-        // Resolve target language ONCE on the complete email so multi-chunk translations stay 100% consistent.
+        // Clean raw URLs / tracking links / footer boilerplate BEFORE language detection, masking, and chunking
+        // so English tracking URLs never skew auto-language detection or waste chunk budget.
+        let cleanedBodyText = TranslationTextCleaner.prepareForTranslation(
+            plainText: body.plainText,
+            rawHTML: body.rawHTML
+        )
+
+        // Resolve target language ONCE on the cleaned email so multi-chunk translations stay 100% consistent.
         let resolvedTarget: TranslationTargetLanguage = effectiveTarget == .auto
-            ? Self.resolveAutoTranslationTarget(subject: message.subject, body: body.plainText)
+            ? Self.resolveAutoTranslationTarget(subject: message.subject, body: cleanedBodyText)
             : effectiveTarget
 
         // Run PrivacyMasker ONCE on the FULL unclipped text before capping/chunking so no sensitive token
         // is ever split across a 3,800-char chunk boundary or the 24,000-char cap.
-        let originalCharCount = body.plainText.count
+        let originalCharCount = cleanedBodyText.count
         let preparedSubject = configSnapshot.maskSensitiveData ? PrivacyMasker.mask(message.subject) : message.subject
-        let preparedFullText = configSnapshot.maskSensitiveData ? PrivacyMasker.mask(body.plainText) : body.plainText
+        let preparedFullText = configSnapshot.maskSensitiveData ? PrivacyMasker.mask(cleanedBodyText) : cleanedBodyText
         let wasCapped = preparedFullText.count > Self.maxTotalTranslationChars
         let textToTranslate = wasCapped
             ? Self.safePrefixPreservingMaskTokens(preparedFullText, maxChars: Self.maxTotalTranslationChars)
@@ -785,7 +792,8 @@ final class AIAssistantController: ObservableObject {
                         prompt = """
                         \(resolvedTarget.promptInstruction)
                         要求：
-                        - 准确自然地传达原意，保留原有段落结构、数字、时间、专有名词、链接以及形如 [PHONE]/[EMAIL]/[CARD_OR_ACCOUNT]/[API_KEY] 的脱敏占位符；
+                        - 只翻译对阅读有实际价值的正文内容，保留原有段落结构、数字、金额、时间、订单号、专有名词以及形如 [PHONE]/[EMAIL]/[CARD_OR_ACCOUNT]/[API_KEY] 的脱敏占位符；
+                        - 忽略并省略无用噪音（如原始网址/追踪链接、按钮跳转地址、退订/隐私条款/版权声明/“在浏览器中查看”等页脚样板），不要翻译也不要原样输出冗长链接；
                         - 先在首行给出「主题：…」译文，空一行再输出正文译文；
                         - 只输出译文本身，不要添加解释、说明或额外前后缀。
                         """
@@ -793,7 +801,8 @@ final class AIAssistantController: ObservableObject {
                         prompt = """
                         \(resolvedTarget.promptInstruction)
                         这是同一封长邮件的第 \(index + 1)/\(chunks.count) 段续文，请直接延续前文语气翻译本段正文：
-                        - 准确自然地传达原意，保留原有段落结构、数字、时间、专有名词、链接以及脱敏占位符；
+                        - 只翻译有实际价值的正文内容，保留原有段落结构、数字、金额、时间、订单号、专有名词及脱敏占位符；
+                        - 忽略并省略原始网址、追踪链接及退订/隐私条款/版权声明等页脚样板，不要原样输出冗长链接；
                         - 不要重复输出主题行，也不要添加任何解释、说明或前后缀。
                         """
                     }
