@@ -111,32 +111,15 @@ struct StandaloneTestRunner {
         assertEqual(searched.count, 1, "search filter count")
         assertEqual(searched[0].id, 100, "search message id")
 
-        // 5. OAuth 2.0 PKCE generation, auth URL building, and callback parsing
-        let pkce = OAuthSubscriptionManager.generatePKCE()
-        assertTrue(pkce.verifier.count >= 43, "PKCE verifier length >= 43")
-        assertTrue(!pkce.challenge.contains("+") && !pkce.challenge.contains("/") && !pkce.challenge.contains("="), "PKCE S256 Base64URL")
+        // 5. Legacy AIAuthMode decoding migrates removed CLI/OAuth modes cleanly to .chatGPT
+        let legacyCLI = try JSONDecoder().decode(AIAuthMode.self, from: Data("\"subscription_cli\"".utf8))
+        let legacyOAuth = try JSONDecoder().decode(AIAuthMode.self, from: Data("\"oauth_pkce\"".utf8))
+        let apiMode = try JSONDecoder().decode(AIAuthMode.self, from: Data("\"api_key\"".utf8))
+        assertEqual(legacyCLI, .chatGPT, "legacy subscription_cli decodes to .chatGPT")
+        assertEqual(legacyOAuth, .chatGPT, "legacy oauth_pkce decodes to .chatGPT")
+        assertEqual(apiMode, .apiKey, "api_key decodes to .apiKey")
 
-        let orURL = try OAuthSubscriptionManager.buildAuthorizationURL(
-            config: OAuthProviderConfig(kind: .openRouter),
-            callbackURL: "http://127.0.0.1:43210/callback",
-            codeChallenge: pkce.challenge,
-            state: "st123"
-        )
-        assertTrue(orURL.absoluteString.contains("code_challenge_method=S256"), "OpenRouter auth URL includes S256")
-        assertTrue(orURL.absoluteString.contains("callback_url="), "OpenRouter auth URL includes callback_url")
-
-        let parsedQuery = OAuthSubscriptionManager.parseCallbackQuery(from: "GET /callback?code=auth_999&state=st123 HTTP/1.1")
-        assertEqual(parsedQuery["code"], "auth_999", "callback code parsed")
-        assertEqual(parsedQuery["state"], "st123", "callback state parsed")
-
-        // 6. Subscription CLI search paths and detection
-        let searchPaths = SubscriptionCLIBridge.searchPaths()
-        assertTrue(searchPaths.contains("/opt/homebrew/bin"), "includes homebrew bin")
-        assertTrue(searchPaths.contains { $0.hasSuffix("/.local/bin") }, "includes ~/.local/bin")
-        let statuses = SubscriptionCLIBridge.detectAll()
-        assertEqual(statuses.count, SubscriptionCLIProvider.allCases.count, "detects all subscription CLI providers")
-
-        // 7. HTML numeric entities & invisible space cleanup
+        // 6. HTML numeric entities & invisible space cleanup
         let encodedHTML = """
         Content-Type: text/html; charset=utf-8
 
@@ -145,21 +128,6 @@ struct StandaloneTestRunner {
         let parsedHTML = EmlxParser.parseEmlxData(Data(encodedHTML.utf8))
         assertTrue(parsedHTML.plainText.contains("您关注的作者 Francis_BTC"), "HTML numeric/hex entities decoded")
         assertTrue(!parsedHTML.plainText.contains("&#"), "no raw HTML entities left")
-
-        // 8. Dynamic Codex models_cache.json parsing
-        let mockCache = """
-        {
-          "models": [
-            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "priority": 1},
-            {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide", "priority": 2},
-            {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list", "priority": 3}
-          ]
-        }
-        """
-        let parsedModels = ModelCatalogService.parseCodexModelsCache(Data(mockCache.utf8))
-        assertEqual(parsedModels.count, 2, "only visible models listed")
-        assertEqual(parsedModels[0].id, "gpt-6.2-sol", "priority 1 first")
-        assertEqual(parsedModels[1].id, "gpt-6.2-astra", "priority 3 second")
 
         // 9. Sender brand domain normalization & personal webmail filtering
         assertEqual(SenderDomainHelper.extractBrandDomain(from: "service@intl.paypal.com"), "paypal.com", "paypal subdomain normalized")
@@ -395,9 +363,6 @@ struct StandaloneTestRunner {
         let parsedGB = EmlxParser.parseEmlxData(gbHeader + gbBody)
         assertEqual(parsedGB.plainText, "你好，测试编码", "8bit GB18030 decoded accurately")
 
-        // 22. OAuth form encoding strictly escapes reserved separators (F12)
-        assertEqual(OAuthSubscriptionManager.urlEncodeForm("a+b&c=d"), "a%2Bb%26c%3Dd", "OAuth form encoding escapes +, &, =")
-
         // 23. Attachment regression: raw UTF-8 Chinese filename + byte-exact 8bit binary attachment
         // including internal CRLF (`\r\n`), trailing spaces, and trailing tabs (`\t`)
         let rawBinBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0xFF, 0xFE, 0xC4, 0xE3, 0x20, 0x20, 0x09])
@@ -462,26 +427,6 @@ struct StandaloneTestRunner {
         let versions = await bigFTS.indexedVersions(in: [101])
         assertEqual(versions[101], 100.0, "indexedVersions returns stored file_mtime")
 
-        // 25. Custom OAuth Keychain accounts are isolated across BOTH different hosts AND different tenants on the SAME host
-        let oauthTenantA = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://login.microsoftonline.com/tenant-a/oauth2/v2.0/authorize",
-            tokenURL: "https://login.microsoftonline.com/tenant-a/oauth2/v2.0/token",
-            clientID: "shared-app-client",
-            apiBaseURL: "https://api.corp.io/v1"
-        )
-        let oauthTenantB = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://login.microsoftonline.com/tenant-b/oauth2/v2.0/authorize",
-            tokenURL: "https://login.microsoftonline.com/tenant-b/oauth2/v2.0/token",
-            clientID: "shared-app-client",
-            apiBaseURL: "https://api.corp.io/v1"
-        )
-        assertTrue(
-            OAuthSubscriptionManager.keychainAccount(for: oauthTenantA) != OAuthSubscriptionManager.keychainAccount(for: oauthTenantB),
-            "custom OAuth keychain accounts isolated across different tenants on the same host"
-        )
-
         // 26. Quoted-printable CRLF soft line break regression (`hello=\r\nworld` -> `helloworld`)
         let qpCRLF = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhello=\r\nworld\r\nhttps://example.com/verify?token=3Dabc=\r\ndef&ok=3D1\r\n=E4=BD=\r\n=A0=E5=A5=BD\r\npadded= \t\r\njoined"
         let parsedQPCRLF = EmlxParser.parseEmlxData(Data(qpCRLF.utf8))
@@ -538,72 +483,6 @@ struct StandaloneTestRunner {
         assertEqual(mergedPage1.messages.count, 200, "merged search page 1 stays capped at 200")
         assertEqual(mergedPage1.messages.first?.id, 9001, "newest body-only hit ranks first in merged search page 1")
         assertTrue(mergedPage1.hasMore, "merged search page 1 reports hasMore = true")
-
-        // 28. OAuth Keychain isolation preserves case-sensitive paths (`/Tenant/` vs `/tenant/`), query params, and scheme/host normalization
-        let oauthUpperTenant = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://idp.example.com/Tenant/oauth2/authorize",
-            tokenURL: "https://idp.example.com/Tenant/oauth2/token",
-            clientID: "shared-client",
-            apiBaseURL: "https://api.example.com/Tenant/v1"
-        )
-        let oauthLowerTenant = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://idp.example.com/tenant/oauth2/authorize",
-            tokenURL: "https://idp.example.com/tenant/oauth2/token",
-            clientID: "shared-client",
-            apiBaseURL: "https://api.example.com/tenant/v1"
-        )
-        let oauthUpperHostSamePath = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "HTTPS://IDP.EXAMPLE.COM:443/Tenant/oauth2/authorize",
-            tokenURL: "https://IDP.example.com/Tenant/oauth2/token",
-            clientID: "shared-client",
-            apiBaseURL: "https://API.example.com/Tenant/v1"
-        )
-        let oauthTrailingSlash = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://idp.example.com/Tenant/oauth2/authorize",
-            tokenURL: "https://idp.example.com/Tenant/oauth2/token/",
-            clientID: "shared-client",
-            apiBaseURL: "https://api.example.com/Tenant/v1"
-        )
-        assertTrue(
-            OAuthSubscriptionManager.keychainAccount(for: oauthUpperTenant) != OAuthSubscriptionManager.keychainAccount(for: oauthLowerTenant),
-            "OAuth keychain account distinguishes /Tenant/ from /tenant/ paths"
-        )
-        assertTrue(
-            OAuthSubscriptionManager.keychainAccount(for: oauthUpperTenant) != OAuthSubscriptionManager.keychainAccount(for: oauthTrailingSlash),
-            "OAuth keychain account distinguishes /token from /token/ (trailing slash preserved per RFC 3986)"
-        )
-        assertEqual(
-            OAuthSubscriptionManager.keychainAccount(for: oauthUpperTenant),
-            OAuthSubscriptionManager.keychainAccount(for: oauthUpperHostSamePath),
-            "OAuth keychain account still normalizes case-insensitive scheme/host and default port"
-        )
-        let oauthQueryA = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://idp.example.com/oauth2/authorize?tenant=TenantA",
-            tokenURL: "https://idp.example.com/oauth2/token?tenant=TenantA",
-            clientID: "shared-client",
-            apiBaseURL: "https://api.example.com/v1"
-        )
-        let oauthQueryB = OAuthProviderConfig(
-            kind: .customPKCE,
-            authorizationURL: "https://idp.example.com/oauth2/authorize?tenant=tenantA",
-            tokenURL: "https://idp.example.com/oauth2/token?tenant=tenantA",
-            clientID: "shared-client",
-            apiBaseURL: "https://api.example.com/v1"
-        )
-        assertTrue(
-            OAuthSubscriptionManager.keychainAccount(for: oauthQueryA) != OAuthSubscriptionManager.keychainAccount(for: oauthQueryB),
-            "OAuth keychain account preserves query parameters and case"
-        )
-        assertEqual(
-            OAuthSubscriptionManager.keychainAccount(for: OAuthProviderConfig(kind: .openRouter)),
-            "oauth-token-openrouter",
-            "Default OpenRouter config preserves legacy keychain account identifier"
-        )
 
         // 29. Low-memory indexing path: checks mtime before reading and skips unchanged .emlx
         let idxMailRoot = FileManager.default.temporaryDirectory
@@ -1106,7 +985,57 @@ struct StandaloneTestRunner {
         let redosElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - redosStart) / 1_000_000.0
         assertTrue(redosElapsedMs < 50.0, "English code-before-keyword regex stays linear under 8000 spaces (\(redosElapsedMs)ms)")
 
-        print("ALL 43 CORE TEST SUITES PASSED")
+        // 44. EnvelopeIndexReader pooled connection + change signature & EmlxParser quick OTP extraction
+        let sigDir = FileManager.default.temporaryDirectory.appendingPathComponent("mp-sig-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: sigDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sigDir) }
+        let sigDBURL = sigDir.appendingPathComponent("Envelope Index")
+        var sigDB: OpaquePointer?
+        assertEqual(sqlite3_open(sigDBURL.path, &sigDB), SQLITE_OK, "create change signature test db")
+        let sigDDL = """
+        CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+        CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+        CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT, comment TEXT);
+        CREATE TABLE messages (ROWID INTEGER PRIMARY KEY, message_id INTEGER, subject INTEGER, sender INTEGER, date_received REAL, read INTEGER, flagged INTEGER, deleted INTEGER, mailbox INTEGER);
+        CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
+        INSERT INTO mailboxes VALUES (1, 'imap://ACC/INBOX'), (2, 'imap://ACC/%5BGmail%5D/All%20Mail');
+        INSERT INTO subjects VALUES (1, 'Hello');
+        INSERT INTO addresses VALUES (1, 'a@example.com', 'Alice');
+        INSERT INTO messages VALUES (1, 1, 1, 1, 1700000000, 0, 0, 0, 2);
+        """
+        assertEqual(sqlite3_exec(sigDB, sigDDL, nil, nil, nil), SQLITE_OK, "seed change signature db")
+        let sigReader = EnvelopeIndexReader(mailVersionURL: sigDir, databaseURL: sigDBURL)
+        let sig1 = try sigReader.fetchChangeSignature()
+        let sig1Repeat = try sigReader.fetchChangeSignature()
+        assertEqual(sig1, sig1Repeat, "change signature stays identical across no-op reads")
+        assertEqual(sqlite3_exec(sigDB, "INSERT INTO labels VALUES (1, 1);", nil, nil, nil), SQLITE_OK, "insert Gmail label")
+        let sig2 = try sigReader.fetchChangeSignature()
+        assertTrue(sig2 != sig1, "change signature detects Gmail labels table change")
+        assertEqual(sqlite3_exec(sigDB, "UPDATE messages SET read = 1 WHERE ROWID = 1;", nil, nil, nil), SQLITE_OK, "mark read")
+        let sig3 = try sigReader.fetchChangeSignature()
+        assertTrue(sig3 != sig2, "change signature detects read status change")
+        sqlite3_close(sigDB)
+
+        let quickMsgDir = sigDir.appendingPathComponent("ACC/INBOX.mbox/1/Data/Messages")
+        try FileManager.default.createDirectory(at: quickMsgDir, withIntermediateDirectories: true)
+        let quickRaw = "From: a@b.com\r\nSubject: Security\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour verification code is 918273."
+        let quickRawData = Data(quickRaw.utf8)
+        var quickEmlx = Data("\(quickRawData.count)\n".utf8)
+        quickEmlx.append(quickRawData)
+        try quickEmlx.write(to: quickMsgDir.appendingPathComponent("99.emlx"))
+        try quickEmlx.write(to: quickMsgDir.appendingPathComponent("100.partial.emlx"))
+        let quickParser = EmlxParser(mailRootURL: sigDir)
+        let qFull = await quickParser.loadVerificationCodeQuick(for: 99)
+        assertEqual(qFull.code, "918273", "quick OTP extracts code from full .emlx")
+        assertEqual(qFull.loadStatus, .ready, "quick OTP reports .ready for full .emlx")
+        assertEqual(qFull.isPartial, false, "quick OTP reports isPartial=false for full .emlx")
+        let qPartial = await quickParser.loadVerificationCodeQuick(for: 100)
+        assertEqual(qPartial.code, "918273", "quick OTP extracts code from .partial.emlx")
+        assertEqual(qPartial.isPartial, true, "quick OTP reports isPartial=true for .partial.emlx")
+        let qMissing = await quickParser.loadVerificationCodeQuick(for: 99999)
+        assertEqual(qMissing.loadStatus, .missing, "quick OTP reports .missing when absent")
+
+        print("ALL 39 CORE TEST SUITES PASSED")
         try await ChatGPTTests.run()
     }
 }

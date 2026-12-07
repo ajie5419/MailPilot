@@ -197,9 +197,6 @@ struct MailDetailView: View {
                             AccountLogoView(
                                 accountID: message.accountID,
                                 email: viewModel.accountEmail(for: message.accountID),
-                                customIconPath: viewModel.accountCustomIconPath(for: message.accountID),
-                                presetLogoID: viewModel.accountPresetLogoID(for: message.accountID),
-                                sfSymbolName: viewModel.accountSFSymbolName(for: message.accountID),
                                 fallbackColor: viewModel.accountBadgeColor(for: message.accountID),
                                 size: 13
                             )
@@ -320,12 +317,13 @@ struct MailDetailView: View {
                     Button {
                         viewModel.openAttachment(att)
                     } label: {
+                        let style = AttachmentFileAppearance.style(for: att.fileExtension)
                         HStack(spacing: 7) {
-                            Image(systemName: iconForAttachment(att))
+                            Image(systemName: style.icon)
                                 .font(.system(size: 13))
-                                .foregroundStyle(colorForAttachment(att))
+                                .foregroundStyle(style.color)
                                 .frame(width: 22, height: 22)
-                                .background(colorForAttachment(att).opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .background(style.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
 
                             Text(att.filename)
                                 .font(.caption.weight(.medium))
@@ -374,114 +372,35 @@ struct MailDetailView: View {
         .background(.background)
     }
 
-    private func iconForAttachment(_ att: MailAttachment) -> String {
-        switch att.fileExtension {
-        case "pdf": return "doc.richtext.fill"
-        case "doc", "docx", "pages": return "doc.text.fill"
-        case "xls", "xlsx", "csv", "numbers": return "tablecells.fill"
-        case "ppt", "pptx", "key": return "play.rectangle.fill"
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return "photo.fill"
-        case "zip", "rar", "7z", "tar", "gz": return "archivebox.fill"
-        default: return "doc.fill"
-        }
-    }
-
-    private func colorForAttachment(_ att: MailAttachment) -> Color {
-        switch att.fileExtension {
-        case "pdf": return .red
-        case "doc", "docx", "pages": return .blue
-        case "xls", "xlsx", "csv", "numbers": return .green
-        case "ppt", "pptx", "key": return .orange
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return .purple
-        case "zip", "rar", "7z", "tar", "gz": return .brown
-        default: return .secondary
-        }
-    }
-
     private func compactActionStrip(for message: MailMessageSummary, hasBlockedRemote: Bool) -> some View {
         let isSummarizing = ai.isInlineSummarizing && ai.inlineCardMode == .summary
         let isTranslating = ai.isInlineSummarizing && ai.inlineCardMode == .translation
         let isShowingTranslation = ai.showInlineSummary && ai.inlineCardMode == .translation
 
         return HStack(spacing: 6) {
-            if isSummarizing {
-                Button {
-                    ai.stopInlineSummary()
-                } label: {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("停止总结")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("停止正在生成的摘要")
-            } else {
-                Button {
-                    ai.summarizeSelectedEmailInline()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("总结邮件")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isLoadingBody)
-                .opacity(viewModel.isLoadingBody ? 0.5 : 1)
-                .help("使用 AI 生成当前邮件摘要")
-            }
+            inlineActionButton(
+                isRunning: isSummarizing,
+                runningTitle: "停止总结",
+                idleTitle: "总结邮件",
+                icon: "sparkles",
+                isPrimary: true,
+                isHighlighted: false,
+                helpText: "使用 AI 生成当前邮件摘要",
+                stopHelp: "停止正在生成的摘要",
+                onRun: { ai.summarizeSelectedEmailInline() }
+            )
 
-            if isTranslating {
-                Button {
-                    ai.stopInlineSummary()
-                } label: {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("停止翻译")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("停止正在进行的翻译")
-            } else {
-                Button {
-                    ai.translateSelectedEmailInline()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text("翻译邮件")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(isShowingTranslation ? Color.accentColor : .primary.opacity(0.84))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(
-                        isShowingTranslation ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.055),
-                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isLoadingBody)
-                .opacity(viewModel.isLoadingBody ? 0.5 : 1)
-                .help("将当前邮件智能翻译（外文译为中文，中文译为英文）")
-            }
+            inlineActionButton(
+                isRunning: isTranslating,
+                runningTitle: "停止翻译",
+                idleTitle: "翻译邮件",
+                icon: "globe",
+                isPrimary: false,
+                isHighlighted: isShowingTranslation,
+                helpText: "将当前邮件智能翻译（外文译为中文，中文译为英文）",
+                stopHelp: "停止正在进行的翻译",
+                onRun: { ai.translateSelectedEmailInline() }
+            )
 
             Spacer(minLength: 8)
 
@@ -529,6 +448,49 @@ struct MailDetailView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
         )
+    }
+
+    @ViewBuilder
+    private func inlineActionButton(
+        isRunning: Bool,
+        runningTitle: String,
+        idleTitle: String,
+        icon: String,
+        isPrimary: Bool,
+        isHighlighted: Bool,
+        helpText: String,
+        stopHelp: String,
+        onRun: @escaping () -> Void
+    ) -> some View {
+        let fg: Color = isRunning
+            ? Color.accentColor
+            : (isPrimary ? .white : (isHighlighted ? Color.accentColor : .primary.opacity(0.84)))
+        let bg: Color = isRunning
+            ? Color.accentColor.opacity(0.14)
+            : (isPrimary ? Color.accentColor : (isHighlighted ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.055)))
+
+        Button {
+            if isRunning { ai.stopInlineSummary() } else { onRun() }
+        } label: {
+            HStack(spacing: isRunning ? 5 : 4) {
+                if isRunning {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 10.5, weight: isPrimary ? .semibold : .medium))
+                }
+                Text(isRunning ? runningTitle : idleTitle)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(bg, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isRunning && viewModel.isLoadingBody)
+        .opacity(!isRunning && viewModel.isLoadingBody ? 0.5 : 1)
+        .help(isRunning ? stopHelp : helpText)
     }
 
     private var inlineSummaryCard: some View {
@@ -742,7 +704,7 @@ struct MailDetailView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                MarkdownBlockView(text: ai.inlineSummaryText)
+                MarkdownTextView(text: ai.inlineSummaryText)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

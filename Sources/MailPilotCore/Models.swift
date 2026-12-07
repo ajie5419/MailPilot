@@ -22,28 +22,19 @@ public struct AccountCustomization: Codable, Equatable, Sendable {
     public var senderDisplayName: String
     public var sidebarName: String
     public var signature: String
-    public var customIconPath: String?
-    public var presetLogoID: String?
-    public var sfSymbolName: String?
 
     private enum CodingKeys: String, CodingKey {
-        case senderDisplayName, sidebarName, signature, customIconPath, presetLogoID, sfSymbolName
+        case senderDisplayName, sidebarName, signature
     }
 
     public init(
         senderDisplayName: String = "",
         sidebarName: String = "",
-        signature: String = "",
-        customIconPath: String? = nil,
-        presetLogoID: String? = nil,
-        sfSymbolName: String? = nil
+        signature: String = ""
     ) {
         self.senderDisplayName = senderDisplayName
         self.sidebarName = sidebarName
         self.signature = signature
-        self.customIconPath = customIconPath
-        self.presetLogoID = presetLogoID
-        self.sfSymbolName = sfSymbolName
     }
 
     public init(from decoder: Decoder) throws {
@@ -51,9 +42,6 @@ public struct AccountCustomization: Codable, Equatable, Sendable {
         self.senderDisplayName = try c.decodeIfPresent(String.self, forKey: .senderDisplayName) ?? ""
         self.sidebarName = try c.decodeIfPresent(String.self, forKey: .sidebarName) ?? ""
         self.signature = try c.decodeIfPresent(String.self, forKey: .signature) ?? ""
-        self.customIconPath = try c.decodeIfPresent(String.self, forKey: .customIconPath)
-        self.presetLogoID = try c.decodeIfPresent(String.self, forKey: .presetLogoID)
-        self.sfSymbolName = try c.decodeIfPresent(String.self, forKey: .sfSymbolName)
     }
 }
 
@@ -173,6 +161,22 @@ public struct MailMessageSummary: Identifiable, Hashable, Sendable {
     public var displaySender: String {
         let trimmed = senderName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? senderAddress : trimmed
+    }
+
+    public func with(isRead: Bool) -> MailMessageSummary {
+        MailMessageSummary(
+            id: id,
+            messageIDHeader: messageIDHeader,
+            subject: subject,
+            senderAddress: senderAddress,
+            senderName: senderName,
+            dateReceived: dateReceived,
+            isRead: isRead,
+            isFlagged: isFlagged,
+            mailboxID: mailboxID,
+            mailboxName: mailboxName,
+            accountID: accountID
+        )
     }
 }
 
@@ -305,8 +309,6 @@ public struct AIChatMessage: Identifiable, Sendable {
 
 public enum AIAuthMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case chatGPT = "chatgpt_direct"
-    case subscriptionCLI = "subscription_cli"
-    case oauthPKCE = "oauth_pkce"
     case apiKey = "api_key"
 
     public var id: String { rawValue }
@@ -314,44 +316,31 @@ public enum AIAuthMode: String, Codable, CaseIterable, Identifiable, Sendable {
     public var displayName: String {
         switch self {
         case .chatGPT: return "ChatGPT 订阅"
-        case .subscriptionCLI: return "订阅 CLI（Claude / ChatGPT）"
-        case .oauthPKCE: return "浏览器 OAuth 登录"
         case .apiKey: return "API Key / 本地模型"
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AIAuthMode(rawValue: raw) ?? .chatGPT
     }
 }
 
 public struct AIConfig: Codable, Sendable, Equatable {
     public var authMode: AIAuthMode
     public var chatGPTModel: String?
-
-    // Mode 1: Subscription CLI
-    public var cliProvider: SubscriptionCLIProvider
-    public var cliCustomPath: String
-    public var cliModelOverride: String
-
-    // Mode 2: OAuth 2.0 PKCE
-    public var oauth: OAuthProviderConfig
-
-    // Mode 3: API Key / Local Ollama
     public var baseURL: String
     public var apiKey: String
     public var model: String
-
-    // Shared Privacy Option
     public var maskSensitiveData: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case authMode, chatGPTModel, cliProvider, cliCustomPath, cliModelOverride, oauth, baseURL, apiKey, model, maskSensitiveData
+        case authMode, chatGPTModel, baseURL, apiKey, model, maskSensitiveData
     }
 
     public init(
         authMode: AIAuthMode = .chatGPT,
         chatGPTModel: String? = nil,
-        cliProvider: SubscriptionCLIProvider = .antigravity,
-        cliCustomPath: String = "",
-        cliModelOverride: String = "",
-        oauth: OAuthProviderConfig = OAuthProviderConfig(),
         baseURL: String = "http://localhost:11434/v1",
         apiKey: String = "",
         model: String = "qwen2.5:14b",
@@ -359,10 +348,6 @@ public struct AIConfig: Codable, Sendable, Equatable {
     ) {
         self.authMode = authMode
         self.chatGPTModel = chatGPTModel
-        self.cliProvider = cliProvider
-        self.cliCustomPath = cliCustomPath
-        self.cliModelOverride = cliModelOverride
-        self.oauth = oauth
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
@@ -373,10 +358,6 @@ public struct AIConfig: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.authMode = try c.decodeIfPresent(AIAuthMode.self, forKey: .authMode) ?? .chatGPT
         self.chatGPTModel = try c.decodeIfPresent(String.self, forKey: .chatGPTModel)
-        self.cliProvider = try c.decodeIfPresent(SubscriptionCLIProvider.self, forKey: .cliProvider) ?? .antigravity
-        self.cliCustomPath = try c.decodeIfPresent(String.self, forKey: .cliCustomPath) ?? ""
-        self.cliModelOverride = try c.decodeIfPresent(String.self, forKey: .cliModelOverride) ?? ""
-        self.oauth = try c.decodeIfPresent(OAuthProviderConfig.self, forKey: .oauth) ?? OAuthProviderConfig()
         self.baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? "http://localhost:11434/v1"
         // Legacy plaintext `apiKey` is decoded only to support one-time migration into Keychain.
         self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
@@ -388,10 +369,6 @@ public struct AIConfig: Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(authMode, forKey: .authMode)
         try c.encodeIfPresent(chatGPTModel, forKey: .chatGPTModel)
-        try c.encode(cliProvider, forKey: .cliProvider)
-        try c.encode(cliCustomPath, forKey: .cliCustomPath)
-        try c.encode(cliModelOverride, forKey: .cliModelOverride)
-        try c.encode(oauth, forKey: .oauth)
         try c.encode(baseURL, forKey: .baseURL)
         // Never persist plaintext API keys into UserDefaults / JSON preferences.
         try c.encode(model, forKey: .model)

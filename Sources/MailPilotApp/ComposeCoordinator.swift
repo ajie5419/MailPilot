@@ -60,36 +60,11 @@ final class ComposeCoordinator: ObservableObject {
         resetTasksForNewDraft()
         let sender = preferredSenderEmail?() ?? ""
         let sigBlock = formattedSignatureBlock(for: sender)
-        let initialBody = sigBlock ?? ""
-        draft = ComposeDraftState(
-            id: UUID(),
-            revision: 0,
-            mode: .new,
-            fromEmail: sender,
-            toText: "",
-            ccText: "",
-            bccText: "",
-            showBCCField: false,
-            subject: "",
-            body: initialBody,
-            appliedSignature: sigBlock,
-            initialToText: "",
-            initialCCText: "",
-            initialSubject: "",
-            initialBody: initialBody
-        )
-        isPresented = true
-        onRefreshAccountEmailsIfEmpty?()
+        presentNewDraft(mode: .new, from: sender, subject: "", body: sigBlock ?? "", signature: sigBlock)
     }
 
     func openReply(for target: MailMessageSummary, verifiedBody: String?, prefilledBody: String? = nil) {
-        openReplyInternal(
-            for: target,
-            verifiedBody: verifiedBody,
-            prefilledBody: prefilledBody,
-            recipients: [],
-            replyAll: false
-        )
+        openReplyInternal(for: target, verifiedBody: verifiedBody, prefilledBody: prefilledBody, recipients: [], replyAll: false)
     }
 
     func openReplyAll(
@@ -98,13 +73,52 @@ final class ComposeCoordinator: ObservableObject {
         verifiedBody: String?,
         prefilledBody: String? = nil
     ) {
-        openReplyInternal(
-            for: target,
-            verifiedBody: verifiedBody,
-            prefilledBody: prefilledBody,
-            recipients: recipients,
-            replyAll: true
+        openReplyInternal(for: target, verifiedBody: verifiedBody, prefilledBody: prefilledBody, recipients: recipients, replyAll: true)
+    }
+
+    private func resolveOriginSender(for accountID: String, actionVerb: String) -> (from: String, warning: String?) {
+        if let originEmail = senderEmailForOriginAccount?(accountID) {
+            return (originEmail, nil)
+        }
+        if (accountEmailsCount?() ?? 0) > 1 {
+            return ("", "未能自动匹配原邮件所属发件账号，请手动确认发件人后再\(actionVerb)。")
+        }
+        return (preferredSenderEmail?() ?? "", nil)
+    }
+
+    @discardableResult
+    private func presentNewDraft(
+        mode: ComposeMode,
+        from: String,
+        to: String = "",
+        cc: String = "",
+        subject: String,
+        body: String,
+        signature: String?,
+        warning: String? = nil
+    ) -> UUID {
+        let draftID = UUID()
+        draft = ComposeDraftState(
+            id: draftID,
+            revision: 0,
+            mode: mode,
+            fromEmail: from,
+            toText: to,
+            ccText: cc,
+            bccText: "",
+            showBCCField: false,
+            subject: subject,
+            body: body,
+            appliedSignature: signature,
+            initialToText: to,
+            initialCCText: cc,
+            initialSubject: subject,
+            initialBody: body,
+            missingOriginAccountWarning: warning
         )
+        isPresented = true
+        onRefreshAccountEmailsIfEmpty?()
+        return draftID
     }
 
     private func openReplyInternal(
@@ -118,21 +132,7 @@ final class ComposeCoordinator: ObservableObject {
         let replySubject = target.subject.lowercased().hasPrefix("re:") ? target.subject : "Re: \(target.subject)"
         let quoteHeader = "\n\n---\n在 \(target.dateReceived.formatted(date: .abbreviated, time: .shortened))，\(target.displaySender) <\(target.senderAddress)> 写道：\n"
         let quoteBody = verifiedBody.map { String($0.prefix(1200)) } ?? ""
-
-        let originEmail = senderEmailForOriginAccount?(target.accountID)
-        let warning: String?
-        let resolvedFrom: String
-        if let originEmail {
-            resolvedFrom = originEmail
-            warning = nil
-        } else if (accountEmailsCount?() ?? 0) > 1 {
-            resolvedFrom = ""
-            warning = "未能自动匹配原邮件所属发件账号，请手动确认发件人后再回复。"
-        } else {
-            resolvedFrom = preferredSenderEmail?() ?? ""
-            warning = nil
-        }
-
+        let (resolvedFrom, warning) = resolveOriginSender(for: target.accountID, actionVerb: "回复")
         let sigBlock = formattedSignatureBlock(for: resolvedFrom)
         let quoteSuffix = quoteBody.isEmpty ? "" : quoteHeader + quoteBody
         let initialBody: String
@@ -148,36 +148,25 @@ final class ComposeCoordinator: ObservableObject {
         let ccText: String
         if replyAll {
             var ownSet = Set((allOwnEmails?() ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-            if !resolvedFrom.isEmpty {
-                ownSet.insert(resolvedFrom.lowercased())
-            }
-            var toAddresses: [String] = []
+            if !resolvedFrom.isEmpty { ownSet.insert(resolvedFrom.lowercased()) }
             var seenLower: Set<String> = []
-            let senderClean = target.senderAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !senderClean.isEmpty && !ownSet.contains(senderClean.lowercased()) {
-                toAddresses.append(senderClean)
-                seenLower.insert(senderClean.lowercased())
-            }
-            for r in recipients where !r.isCC {
-                let addr = r.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            func appendUnique(_ raw: String, into list: inout [String]) {
+                let addr = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 let lower = addr.lowercased()
                 if !addr.isEmpty && !ownSet.contains(lower) && seenLower.insert(lower).inserted {
-                    toAddresses.append(addr)
+                    list.append(addr)
                 }
             }
+            var toAddresses: [String] = []
+            let senderClean = target.senderAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            appendUnique(senderClean, into: &toAddresses)
+            for r in recipients where !r.isCC { appendUnique(r.address, into: &toAddresses) }
             if toAddresses.isEmpty && !senderClean.isEmpty {
                 toAddresses.append(senderClean)
                 seenLower.insert(senderClean.lowercased())
             }
-
             var ccAddresses: [String] = []
-            for r in recipients where r.isCC {
-                let addr = r.address.trimmingCharacters(in: .whitespacesAndNewlines)
-                let lower = addr.lowercased()
-                if !addr.isEmpty && !ownSet.contains(lower) && seenLower.insert(lower).inserted {
-                    ccAddresses.append(addr)
-                }
-            }
+            for r in recipients where r.isCC { appendUnique(r.address, into: &ccAddresses) }
             toText = toAddresses.joined(separator: ", ")
             ccText = ccAddresses.joined(separator: ", ")
         } else {
@@ -185,26 +174,16 @@ final class ComposeCoordinator: ObservableObject {
             ccText = ""
         }
 
-        draft = ComposeDraftState(
-            id: UUID(),
-            revision: 0,
+        presentNewDraft(
             mode: replyAll ? .replyAll : .reply,
-            fromEmail: resolvedFrom,
-            toText: toText,
-            ccText: ccText,
-            bccText: "",
-            showBCCField: false,
+            from: resolvedFrom,
+            to: toText,
+            cc: ccText,
             subject: replySubject,
             body: initialBody,
-            appliedSignature: sigBlock,
-            initialToText: toText,
-            initialCCText: ccText,
-            initialSubject: replySubject,
-            initialBody: initialBody,
-            missingOriginAccountWarning: warning
+            signature: sigBlock,
+            warning: warning
         )
-        isPresented = true
-        onRefreshAccountEmailsIfEmpty?()
     }
 
     func openForward(
@@ -223,53 +202,20 @@ final class ComposeCoordinator: ObservableObject {
         主题：\(target.subject)
 
         """
-        let bodyText = verifiedBody ?? ""
-        let originEmail = senderEmailForOriginAccount?(target.accountID)
-        let warning: String?
-        let resolvedFrom: String
-        if let originEmail {
-            resolvedFrom = originEmail
-            warning = nil
-        } else if (accountEmailsCount?() ?? 0) > 1 {
-            resolvedFrom = ""
-            warning = "未能自动匹配原邮件所属发件账号，请手动确认发件人后再转发。"
-        } else {
-            resolvedFrom = preferredSenderEmail?() ?? ""
-            warning = nil
-        }
-
+        let (resolvedFrom, warning) = resolveOriginSender(for: target.accountID, actionVerb: "转发")
         let sigBlock = formattedSignatureBlock(for: resolvedFrom)
-        let initialBody = (sigBlock ?? "") + header + bodyText
-        let draftID = UUID()
-        draft = ComposeDraftState(
-            id: draftID,
-            revision: 0,
+        let draftID = presentNewDraft(
             mode: .forward,
-            fromEmail: resolvedFrom,
-            toText: "",
-            ccText: "",
-            bccText: "",
-            showBCCField: false,
+            from: resolvedFrom,
             subject: fwdSubject,
-            body: initialBody,
-            appliedSignature: sigBlock,
-            initialToText: "",
-            initialCCText: "",
-            initialSubject: fwdSubject,
-            initialBody: initialBody,
-            missingOriginAccountWarning: warning
+            body: (sigBlock ?? "") + header + (verifiedBody ?? ""),
+            signature: sigBlock,
+            warning: warning
         )
-        isPresented = true
-        onRefreshAccountEmailsIfEmpty?()
 
         // Automatically import original email attachments into the forward draft.
         if !originalAttachments.isEmpty, let materialize = onMaterializeAttachment {
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .progress(nil),
-                    message: "正在带入原邮件的 \(originalAttachments.count) 个附件…"
-                )
-            )
+            showBanner(.progress(nil), "正在带入原邮件的 \(originalAttachments.count) 个附件…")
             forwardImportTask = Task { [weak self] in
                 var urls: [URL] = []
                 var failedNames: [String] = []
@@ -286,11 +232,9 @@ final class ComposeCoordinator: ObservableObject {
                     self.addAttachments(urls)
                 } else if !failedNames.isEmpty {
                     self.showBanner(
-                        ComposeFeedbackBanner(
-                            kind: .warning,
-                            message: "原邮件附件未能自动导入（\(failedNames.count) 个）",
-                            detail: "原附件可能尚未缓存到本地：\(failedNames.prefix(2).joined(separator: "、"))"
-                        )
+                        .warning,
+                        "原邮件附件未能自动导入（\(failedNames.count) 个）",
+                        detail: "原附件可能尚未缓存到本地：\(failedNames.prefix(2).joined(separator: "、"))"
                     )
                 }
             }
@@ -353,14 +297,7 @@ final class ComposeCoordinator: ObservableObject {
     }
 
     func selectContactSuggestion(_ contact: MailContactSuggestion, for field: ComposeRecipientField) {
-        switch field {
-        case .to:
-            draft.toText = Self.replacingTrailingToken(in: draft.toText, with: contact.address)
-        case .cc:
-            draft.ccText = Self.replacingTrailingToken(in: draft.ccText, with: contact.address)
-        case .bcc:
-            draft.bccText = Self.replacingTrailingToken(in: draft.bccText, with: contact.address)
-        }
+        draft[field] = Self.replacingTrailingToken(in: draft[field], with: contact.address)
         contactSuggestions = []
     }
 
@@ -392,6 +329,15 @@ final class ComposeCoordinator: ObservableObject {
     }
 
     // MARK: - Inline Feedback Banner
+
+    func showBanner(
+        _ kind: ComposeFeedbackBanner.Kind,
+        _ message: String,
+        detail: String? = nil,
+        autoDismissAfter seconds: Double? = nil
+    ) {
+        showBanner(ComposeFeedbackBanner(kind: kind, message: message, detail: detail), autoDismissAfter: seconds)
+    }
 
     func showBanner(_ banner: ComposeFeedbackBanner, autoDismissAfter seconds: Double? = nil) {
         bannerDismissTask?.cancel()
@@ -445,13 +391,7 @@ final class ComposeCoordinator: ObservableObject {
             }
             guard let self, self.draft.id == draftID else { return }
             if urls.isEmpty {
-                self.showBanner(
-                    ComposeFeedbackBanner(
-                        kind: .error,
-                        message: "无法读取拖入的文件",
-                        detail: "请尝试点击左下角「添加附件」按钮选择本地文件"
-                    )
-                )
+                self.showBanner(.error, "无法读取拖入的文件", detail: "请尝试点击左下角「添加附件」按钮选择本地文件")
             } else {
                 self.addAttachments(urls)
             }
@@ -486,14 +426,7 @@ final class ComposeCoordinator: ObservableObject {
 
         if newItems.isEmpty {
             let names = skippedDuplicates.prefix(2).joined(separator: "、")
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .info,
-                    message: "所选附件已在列表中，无需重复添加",
-                    detail: names.isEmpty ? nil : names
-                ),
-                autoDismissAfter: 3
-            )
+            showBanner(.info, "所选附件已在列表中，无需重复添加", detail: names.isEmpty ? nil : names, autoDismissAfter: 3)
             return
         }
 
@@ -527,12 +460,7 @@ final class ComposeCoordinator: ObservableObject {
         draft.attachments[idx].status = .preparing(progress: 0.05, detail: "重试中…")
         draft.attachments[idx].sizeBytes = nil
 
-        showBanner(
-            ComposeFeedbackBanner(
-                kind: .progress(0.05),
-                message: "正在重新准备附件「\(draft.attachments[idx].filename)」…"
-            )
-        )
+        showBanner(.progress(0.05), "正在重新准备附件「\(draft.attachments[idx].filename)」…")
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -650,45 +578,25 @@ final class ComposeCoordinator: ObservableObject {
         if failed.isEmpty {
             if draft.exceedsRecommendedAttachmentLimit {
                 showBanner(
-                    ComposeFeedbackBanner(
-                        kind: .warning,
-                        message: "已添加 \(succeeded.count) 个附件（本次 \(batchSizeText)）\(dupNote)",
-                        detail: "当前附件总大小 \(draft.formattedTotalAttachmentSize)，超过 25 MB 可能被部分邮箱拒收"
-                    )
+                    .warning,
+                    "已添加 \(succeeded.count) 个附件（本次 \(batchSizeText)）\(dupNote)",
+                    detail: "当前附件总大小 \(draft.formattedTotalAttachmentSize)，超过 25 MB 可能被部分邮箱拒收"
                 )
             } else {
                 let singleName = succeeded.count == 1 ? "「\(succeeded[0].filename)」" : "\(succeeded.count) 个附件"
-                showBanner(
-                    ComposeFeedbackBanner(
-                        kind: .success,
-                        message: "已成功添加\(singleName)（\(batchSizeText)）\(dupNote)"
-                    ),
-                    autoDismissAfter: 4
-                )
+                showBanner(.success, "已成功添加\(singleName)（\(batchSizeText)）\(dupNote)", autoDismissAfter: 4)
             }
         } else if !succeeded.isEmpty {
             let firstErr = failed[0]
-            let reason = firstErr.status.failureReason ?? "读取失败"
             showBanner(
-                ComposeFeedbackBanner(
-                    kind: .warning,
-                    message: "成功添加 \(succeeded.count) 个附件，\(failed.count) 个失败",
-                    detail: "「\(firstErr.filename)」：\(reason)"
-                )
+                .warning,
+                "成功添加 \(succeeded.count) 个附件，\(failed.count) 个失败",
+                detail: "「\(firstErr.filename)」：\(firstErr.status.failureReason ?? "读取失败")"
             )
         } else {
             let firstErr = failed[0]
-            let reason = firstErr.status.failureReason ?? "读取失败"
-            let title = failed.count == 1
-                ? "添加附件「\(firstErr.filename)」失败"
-                : "\(failed.count) 个附件添加失败"
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .error,
-                    message: title,
-                    detail: reason
-                )
-            )
+            let title = failed.count == 1 ? "添加附件「\(firstErr.filename)」失败" : "\(failed.count) 个附件添加失败"
+            showBanner(.error, title, detail: firstErr.status.failureReason ?? "读取失败")
         }
     }
 
@@ -817,69 +725,47 @@ final class ComposeCoordinator: ObservableObject {
     // MARK: - Send & Save Draft
 
     func sendMail() {
-        guard !draft.isSending else { return }
-        draft.showDiscardConfirmation = false
-        clearContactSuggestions()
-        if draft.isPreparingAttachments {
-            showBanner(
-                ComposeFeedbackBanner(kind: .info, message: "附件仍在准备中，请等待完成后发送"),
-                autoDismissAfter: 3
-            )
-            return
-        }
-        if draft.failedAttachmentsCount > 0 {
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .error,
-                    message: "存在 \(draft.failedAttachmentsCount) 个加载失败的附件",
-                    detail: "请点击附件上的刷新按钮重试，或移除失败附件后再发送"
-                )
-            )
-            return
-        }
-        let toList = parseEmailList(draft.toText)
-        guard !toList.isEmpty else {
-            showBanner(
-                ComposeFeedbackBanner(kind: .warning, message: "请填写至少一个收件人邮箱"),
-                autoDismissAfter: 3
-            )
-            return
-        }
-        if (accountEmailsCount?() ?? 0) > 0 &&
-            draft.fromEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            draft.missingOriginAccountWarning != nil {
-            showBanner(
-                ComposeFeedbackBanner(kind: .warning, message: "请先选择发件账号再发送"),
-                autoDismissAfter: 3
-            )
-            return
-        }
-        dispatchToMailApp(toList: toList, shouldSend: true)
+        submitDraft(shouldSend: true)
     }
 
     func saveDraft() {
+        submitDraft(shouldSend: false)
+    }
+
+    private func submitDraft(shouldSend: Bool) {
         guard !draft.isSending else { return }
         draft.showDiscardConfirmation = false
         clearContactSuggestions()
         if draft.isPreparingAttachments {
             showBanner(
-                ComposeFeedbackBanner(kind: .info, message: "附件仍在准备中，请等待完成后再保存草稿"),
+                .info,
+                shouldSend ? "附件仍在准备中，请等待完成后发送" : "附件仍在准备中，请等待完成后再保存草稿",
                 autoDismissAfter: 3
             )
             return
         }
         if draft.failedAttachmentsCount > 0 {
             showBanner(
-                ComposeFeedbackBanner(
-                    kind: .error,
-                    message: "存在 \(draft.failedAttachmentsCount) 个加载失败的附件",
-                    detail: "请先重试或移除失败附件后再保存草稿"
-                )
+                .error,
+                "存在 \(draft.failedAttachmentsCount) 个加载失败的附件",
+                detail: shouldSend ? "请点击附件上的刷新按钮重试，或移除失败附件后再发送" : "请先重试或移除失败附件后再保存草稿"
             )
             return
         }
         let toList = parseEmailList(draft.toText)
-        dispatchToMailApp(toList: toList, shouldSend: false)
+        if shouldSend {
+            guard !toList.isEmpty else {
+                showBanner(.warning, "请填写至少一个收件人邮箱", autoDismissAfter: 3)
+                return
+            }
+            if (accountEmailsCount?() ?? 0) > 0 &&
+                draft.fromEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                draft.missingOriginAccountWarning != nil {
+                showBanner(.warning, "请先选择发件账号再发送", autoDismissAfter: 3)
+                return
+            }
+        }
+        dispatchToMailApp(toList: toList, shouldSend: shouldSend)
     }
 
     private func dispatchToMailApp(toList: [String], shouldSend: Bool) {
@@ -894,83 +780,54 @@ final class ComposeCoordinator: ObservableObject {
             let url = draft.attachments[idx].url
             if !FileManager.default.fileExists(atPath: url.path) {
                 draft.attachments[idx].status = .failed(reason: "文件已被移动或删除")
-                if missingIndex == nil { missingIndex = idx }
+                missingIndex = missingIndex ?? idx
             } else if !FileManager.default.isReadableFile(atPath: url.path) {
                 draft.attachments[idx].status = .failed(reason: "无读取权限")
-                if missingIndex == nil { missingIndex = idx }
+                missingIndex = missingIndex ?? idx
             }
         }
         if let missingIndex {
             let item = draft.attachments[missingIndex]
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .error,
-                    message: "附件「\(item.filename)」无法发送",
-                    detail: item.status.failureReason ?? "请重新添加该附件"
-                )
-            )
+            showBanner(.error, "附件「\(item.filename)」无法发送", detail: item.status.failureReason ?? "请重新添加该附件")
             return
         }
 
         let currentDraft = draft
         let draftID = currentDraft.id
-        let attachmentItems = currentDraft.attachments
-        let attachmentURLs = attachmentItems.map(\.url)
+        let attachmentURLs = currentDraft.attachments.map(\.url)
         let senderHeader = formattedSenderHeader?(currentDraft.fromEmail)
 
         draft.isSending = true
         if !attachmentURLs.isEmpty {
             draft.sendPhaseLabel = shouldSend ? "附加并发送..." : "附加并保存..."
-            for idx in draft.attachments.indices {
-                draft.attachments[idx].status = .attaching
-            }
+            for idx in draft.attachments.indices { draft.attachments[idx].status = .attaching }
             showBanner(
-                ComposeFeedbackBanner(
-                    kind: .progress(nil),
-                    message: shouldSend
-                        ? "正在将 \(attachmentURLs.count) 个附件（\(currentDraft.formattedTotalAttachmentSize)）交给系统 Mail.app 发送…"
-                        : "正在将 \(attachmentURLs.count) 个附件（\(currentDraft.formattedTotalAttachmentSize)）保存至草稿箱…",
-                    detail: "大附件可能需要数秒，请勿关闭窗口"
-                )
+                .progress(nil),
+                shouldSend
+                    ? "正在将 \(attachmentURLs.count) 个附件（\(currentDraft.formattedTotalAttachmentSize)）交给系统 Mail.app 发送…"
+                    : "正在将 \(attachmentURLs.count) 个附件（\(currentDraft.formattedTotalAttachmentSize)）保存至草稿箱…",
+                detail: "大附件可能需要数秒，请勿关闭窗口"
             )
         } else {
             draft.sendPhaseLabel = shouldSend ? "发送中..." : "保存中..."
-            showBanner(
-                ComposeFeedbackBanner(
-                    kind: .progress(nil),
-                    message: shouldSend ? "正在交给系统 Mail.app 发送…" : "正在保存至草稿箱…"
-                )
-            )
+            showBanner(.progress(nil), shouldSend ? "正在交给系统 Mail.app 发送…" : "正在保存至草稿箱…")
         }
 
         Task { [weak self] in
             guard let self else { return }
             do {
-                if shouldSend {
-                    try await MailAppleScriptBridge.sendMessage(
-                        from: senderHeader,
-                        to: toList,
-                        cc: ccList,
-                        bcc: bccList,
-                        subject: currentDraft.subject.isEmpty ? "(无主题)" : currentDraft.subject,
-                        body: currentDraft.body,
-                        attachmentURLs: attachmentURLs
-                    )
-                } else {
-                    try await MailAppleScriptBridge.saveDraft(
-                        from: senderHeader,
-                        to: toList,
-                        cc: ccList,
-                        bcc: bccList,
-                        subject: currentDraft.subject.isEmpty ? "(无主题)" : currentDraft.subject,
-                        body: currentDraft.body,
-                        attachmentURLs: attachmentURLs
-                    )
-                }
+                let dispatch = shouldSend ? MailAppleScriptBridge.sendMessage : MailAppleScriptBridge.saveDraft
+                try await dispatch(
+                    senderHeader,
+                    toList,
+                    ccList,
+                    bccList,
+                    currentDraft.subject.isEmpty ? "(无主题)" : currentDraft.subject,
+                    currentDraft.body,
+                    attachmentURLs
+                )
                 if self.draft.id == draftID {
-                    for idx in self.draft.attachments.indices {
-                        self.draft.attachments[idx].status = .attached
-                    }
+                    for idx in self.draft.attachments.indices { self.draft.attachments[idx].status = .attached }
                     self.draft.isSending = false
                     self.draft.sendPhaseLabel = nil
                     self.dismissBanner()
@@ -984,11 +841,9 @@ final class ComposeCoordinator: ObservableObject {
                     self.draft.isSending = false
                     self.draft.sendPhaseLabel = nil
                     self.showBanner(
-                        ComposeFeedbackBanner(
-                            kind: .error,
-                            message: shouldSend ? "附件附加失败，邮件未发送" : "附件附加失败，草稿未保存",
-                            detail: attachErr.localizedDescription
-                        )
+                        .error,
+                        shouldSend ? "附件附加失败，邮件未发送" : "附件附加失败，草稿未保存",
+                        detail: attachErr.localizedDescription
                     )
                 }
             } catch {
@@ -997,11 +852,9 @@ final class ComposeCoordinator: ObservableObject {
                     self.draft.isSending = false
                     self.draft.sendPhaseLabel = nil
                     self.showBanner(
-                        ComposeFeedbackBanner(
-                            kind: .error,
-                            message: shouldSend ? "发送失败（草稿内容已保留）" : "保存草稿失败",
-                            detail: error.localizedDescription
-                        )
+                        .error,
+                        shouldSend ? "发送失败（草稿内容已保留）" : "保存草稿失败",
+                        detail: error.localizedDescription
                     )
                 }
             }
@@ -1059,13 +912,7 @@ final class ComposeCoordinator: ObservableObject {
             } catch {
                 if !Task.isCancelled, self.draft.id == draftID {
                     self.draft.pendingAIPolish = nil
-                    self.showBanner(
-                        ComposeFeedbackBanner(
-                            kind: .error,
-                            message: "AI 润色失败",
-                            detail: error.localizedDescription
-                        )
-                    )
+                    self.showBanner(.error, "AI 润色失败", detail: error.localizedDescription)
                 }
             }
             if self.draft.id == draftID {
@@ -1086,10 +933,7 @@ final class ComposeCoordinator: ObservableObject {
         draft.revision += 1
         draft.pendingAIPolish = nil
         draft.polishBaseRevision = nil
-        showBanner(
-            ComposeFeedbackBanner(kind: .success, message: "已采纳 AI 润色内容"),
-            autoDismissAfter: 3
-        )
+        showBanner(.success, "已采纳 AI 润色内容", autoDismissAfter: 3)
     }
 
     func discardPendingAIPolish() {

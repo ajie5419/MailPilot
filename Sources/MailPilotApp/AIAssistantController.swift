@@ -40,7 +40,7 @@ enum TranslationTargetLanguage: String, CaseIterable, Identifiable {
     }
 }
 
-/// Manages AI configuration, subscription/OAuth/CLI/API-key authentication, model catalog,
+/// Manages AI configuration, ChatGPT subscription / API-key authentication, model catalog,
 /// inline email summaries, and the AI assistant conversation drawer.
 @MainActor
 final class AIAssistantController: ObservableObject {
@@ -51,8 +51,6 @@ final class AIAssistantController: ObservableObject {
                 chatGPTTestState = .idle
             }
             if aiConfig.authMode != oldValue.authMode
-                || aiConfig.cliProvider != oldValue.cliProvider
-                || aiConfig.oauth != oldValue.oauth
                 || aiConfig.baseURL != oldValue.baseURL
                 || aiConfig.apiKey != oldValue.apiKey {
                 refreshAuthStatuses()
@@ -60,12 +58,8 @@ final class AIAssistantController: ObservableObject {
             }
         }
     }
-    @Published var cliStatuses: [SubscriptionCLIStatus] = []
     @Published var availableModels: [ModelOption] = []
     @Published var isLoadingModels = false
-    @Published var oauthTokenBundle: OAuthTokenBundle?
-    @Published var isOAuthSigningIn = false
-    @Published var oauthStatusMessage: String?
     @Published var chatGPTAccounts: [ChatGPTAccount] = []
     @Published var chatGPTAccount: ChatGPTAccount?
     @Published var chatGPTStatusMessage: String?
@@ -116,10 +110,8 @@ final class AIAssistantController: ObservableObject {
     }
 
     private let aiService = AIService()
-    private var summaryCache: [String: CachedSummaryEntry] = [:]
-    private var summaryCacheOrder: [String] = []
-    private var translationCache: [String: CachedTranslationEntry] = [:]
-    private var translationCacheOrder: [String] = []
+    private var summaryCache = BoundedLRUCache<String, CachedSummaryEntry>(capacity: maxPersistedSummaries)
+    private var translationCache = BoundedLRUCache<String, CachedTranslationEntry>(capacity: 80)
     private var chatGPTLoginTask: Task<Void, Never>?
     private var modelLoadTask: Task<Void, Never>?
     private var aiQueryTask: Task<Void, Never>?
@@ -128,7 +120,6 @@ final class AIAssistantController: ObservableObject {
     private var inlineStreamGeneration: UInt64 = 0
 
     private static let aiConfigStorageKey = "MailPilot.AIConfig.v2"
-    private static let chatGPTMigrationKey = "MailPilot.ChatGPTMigration.v1"
     private static let includeAttachmentsKey = "MailPilot.IncludeAttachmentsInAI.v1"
     private static let maxPersistedSummaries = 300
 
@@ -137,10 +128,6 @@ final class AIAssistantController: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.aiConfigStorageKey),
            let decoded = try? JSONDecoder().decode(AIConfig.self, from: data) {
             var migrated = decoded
-            if !UserDefaults.standard.bool(forKey: Self.chatGPTMigrationKey),
-               decoded.authMode == .subscriptionCLI && decoded.cliProvider == .codex {
-                migrated.authMode = .chatGPT
-            }
             // One-time safe migration: move any legacy plaintext API Key from UserDefaults into Keychain.
             // Only rewrite UserDefaults (stripping plaintext apiKey) if Keychain write succeeds.
             let keyAccount = AIConfig.apiKeyKeychainAccount(for: migrated.baseURL)
@@ -164,12 +151,7 @@ final class AIAssistantController: ObservableObject {
             }
             self.aiConfig = fresh
         }
-        if UserDefaults.standard.object(forKey: Self.includeAttachmentsKey) != nil {
-            self.includeAttachmentsInAI = UserDefaults.standard.bool(forKey: Self.includeAttachmentsKey)
-        } else {
-            self.includeAttachmentsInAI = true
-        }
-        UserDefaults.standard.set(true, forKey: Self.chatGPTMigrationKey)
+        self.includeAttachmentsInAI = DefaultsStore.bool(Self.includeAttachmentsKey, default: true)
         if shouldPersistMigratedConfig {
             saveAIConfig()
         }
@@ -223,10 +205,6 @@ final class AIAssistantController: ObservableObject {
         switch aiConfig.authMode {
         case .chatGPT:
             return chatGPTAccount?.signedIn == true ? "ChatGPT 已登录" : "ChatGPT 未登录"
-        case .subscriptionCLI:
-            return aiConfig.cliProvider.shortBadge
-        case .oauthPKCE:
-            return oauthTokenBundle != nil ? "OAuth 已登录" : "OAuth 未登录"
         case .apiKey:
             return aiConfig.baseURL.contains("localhost") ? "本地模型" : "API Key"
         }
@@ -236,23 +214,10 @@ final class AIAssistantController: ObservableObject {
         switch aiConfig.authMode {
         case .chatGPT:
             return aiConfig.chatGPTModel ?? "未选择模型"
-        case .subscriptionCLI:
-            let custom = aiConfig.cliModelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-            return custom.isEmpty ? "默认模型" : custom
-        case .oauthPKCE:
-            let m = aiConfig.oauth.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            return m.isEmpty ? "未选择" : m
         case .apiKey:
             let m = aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines)
             return m.isEmpty ? "未选择" : m
         }
-    }
-
-    var currentSuggestedModels: [String] {
-        if !availableModels.isEmpty {
-            return availableModels.map(\.id)
-        }
-        return aiConfig.authMode == .chatGPT ? [] : aiConfig.cliProvider.suggestedModels
     }
 
     func refreshAvailableModels() {
@@ -291,41 +256,16 @@ final class AIAssistantController: ObservableObject {
         switch aiConfig.authMode {
         case .chatGPT:
             aiConfig.chatGPTModel = model
-        case .subscriptionCLI:
-            aiConfig.cliModelOverride = model
-        case .oauthPKCE:
-            aiConfig.oauth.model = model
         case .apiKey:
             aiConfig.model = model
         }
     }
 
-    func switchCLIProvider(_ provider: SubscriptionCLIProvider) {
-        aiConfig.authMode = .subscriptionCLI
-        aiConfig.cliProvider = provider
-        aiConfig.cliModelOverride = ""
-    }
-
-    // MARK: - Auth Flows (ChatGPT / CLI / OAuth / API Key)
+    // MARK: - Auth Flows (ChatGPT / API Key)
 
     func refreshAuthStatuses() {
-        let shouldDetectCLI = aiConfig.authMode == .subscriptionCLI
-        let oauthAccount = OAuthSubscriptionManager.keychainAccount(for: aiConfig.oauth)
         Task { [weak self] in
             await self?.refreshChatGPTAccounts()
-        }
-        Task.detached(priority: .utility) { [weak self] in
-            let detectedCLI = shouldDetectCLI ? SubscriptionCLIBridge.detectAll() : nil
-            let loadedOAuth = KeychainStore.loadToken(account: oauthAccount)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if let detectedCLI {
-                    self.cliStatuses = detectedCLI
-                }
-                if OAuthSubscriptionManager.keychainAccount(for: self.aiConfig.oauth) == oauthAccount {
-                    self.oauthTokenBundle = loadedOAuth
-                }
-            }
         }
     }
 
@@ -430,42 +370,6 @@ final class AIAssistantController: ObservableObject {
                 chatGPTTestState = .failure("验证失败：\(error.localizedDescription)")
             }
         }
-    }
-
-    func openCLILoginInTerminal(_ provider: SubscriptionCLIProvider) {
-        SubscriptionCLIBridge.openTerminalForLogin(provider: provider)
-        onShowToast?("已打开终端运行 `\(provider.loginCommandHint)`，完成登录后即可直接使用")
-    }
-
-    func startOAuthSignIn() {
-        guard !isOAuthSigningIn else { return }
-        isOAuthSigningIn = true
-        oauthStatusMessage = "正在等待浏览器完成授权..."
-
-        let config = aiConfig.oauth
-        Task {
-            do {
-                let bundle = try await OAuthSubscriptionManager.signIn(config: config) { url in
-                    Task { @MainActor in
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                self.oauthTokenBundle = bundle
-                self.oauthStatusMessage = "已登录：\(bundle.accountLabel ?? "订阅账号")"
-                self.onShowToast?("OAuth 订阅登录成功，令牌已安全存入系统钥匙串")
-            } catch {
-                self.oauthStatusMessage = error.localizedDescription
-                self.onShowToast?(error.localizedDescription)
-            }
-            self.isOAuthSigningIn = false
-        }
-    }
-
-    func signOutOAuth() {
-        OAuthSubscriptionManager.signOut(config: aiConfig.oauth)
-        oauthTokenBundle = nil
-        oauthStatusMessage = "已退出登录并清除钥匙串凭据"
-        onShowToast?("已退出 OAuth 登录")
     }
 
     // MARK: - API Key Keychain Isolation (Per Endpoint Host)
@@ -972,15 +876,7 @@ final class AIAssistantController: ObservableObject {
     }
 
     private func storeTranslation(_ entry: CachedTranslationEntry, for key: String) {
-        translationCache[key] = entry
-        if let idx = translationCacheOrder.firstIndex(of: key) {
-            translationCacheOrder.remove(at: idx)
-        }
-        translationCacheOrder.append(key)
-        while translationCacheOrder.count > 80 {
-            let oldest = translationCacheOrder.removeFirst()
-            translationCache.removeValue(forKey: oldest)
-        }
+        translationCache.set(entry, forKey: key)
     }
 
     func stopInlineSummary() {
@@ -1024,24 +920,22 @@ final class AIAssistantController: ObservableObject {
         let targetID = message.id
         Task { [weak self] in
             guard let self else { return }
-            let (attachmentSection, readNames) = includeAttachments
-                ? await self.extractAttachmentsContext(for: body)
-                : ("", [])
+            let prepared = await self.prepareSingleEmailContext(
+                message: message,
+                body: body,
+                includeAttachments: includeAttachments,
+                maskBeforeClipping: configSnapshot.maskSensitiveData
+            )
             guard self.currentSelectedMessageID?() == targetID else { return }
-            self.lastReadAttachmentNames = readNames
+            self.lastReadAttachmentNames = prepared.attachmentNames
             self.runAIQuery(
                 userPrompt: prompt,
-                contextOverride: self.buildSingleEmailContext(
-                    message: message,
-                    body: body,
-                    attachmentSection: attachmentSection,
-                    maskBeforeClipping: configSnapshot.maskSensitiveData
-                ),
+                contextOverride: prepared.context,
                 captureAsDraft: false,
                 showUserBubble: false,
                 configOverride: configSnapshot,
                 cacheSummaryKey: cacheKey,
-                cacheAttachmentNames: readNames
+                cacheAttachmentNames: prepared.attachmentNames
             )
         }
     }
@@ -1095,34 +989,15 @@ final class AIAssistantController: ObservableObject {
                 2. **关键信息 / 金额 / 日期 / 条款**（要点列出）
                 3. **需要关注或核对的事项**
                 """
-                let configSnapshot = self.aiConfig
-                do {
-                    let reply = try await self.aiService.chat(
-                        config: configSnapshot,
-                        systemPrompt: systemContext,
-                        history: [],
-                        userMessage: prompt,
-                        onPartial: { [weak self] partialText in
-                            Task { @MainActor [weak self] in
-                                guard let self, self.currentSelectedMessageID?() == targetMessageID else { return }
-                                self.updateAssistantMessage(id: placeholderID, content: partialText)
-                            }
-                        }
-                    )
-                    guard !Task.isCancelled, self.currentSelectedMessageID?() == targetMessageID else { return }
-                    self.updateAssistantMessage(id: placeholderID, content: reply)
-                } catch {
-                    if !Task.isCancelled, self.currentSelectedMessageID?() == targetMessageID {
-                        self.updateAssistantMessage(
-                            id: placeholderID,
-                            content: "解读失败：\(error.localizedDescription)",
-                            isError: true
-                        )
-                    }
-                }
-                if self.currentSelectedMessageID?() == targetMessageID {
-                    self.isAIThinking = false
-                }
+                await self.streamChatIntoBubble(
+                    placeholderID: placeholderID,
+                    config: self.aiConfig,
+                    systemPrompt: systemContext,
+                    history: [],
+                    userMessage: prompt,
+                    errorPrefix: "解读失败",
+                    requireMessageID: targetMessageID
+                )
             }
         }
     }
@@ -1136,15 +1011,19 @@ final class AIAssistantController: ObservableObject {
         直接输出邮件正文内容（不要输出解释性前后缀），方便我直接放入草稿箱修改后发送。
         """
         let includeAttachments = includeAttachmentsInAI
+        let maskBeforeClipping = aiConfig.maskSensitiveData
         Task { [weak self] in
             guard let self else { return }
-            let (attachmentSection, readNames) = includeAttachments
-                ? await self.extractAttachmentsContext(for: body)
-                : ("", [])
-            self.lastReadAttachmentNames = readNames
+            let prepared = await self.prepareSingleEmailContext(
+                message: message,
+                body: body,
+                includeAttachments: includeAttachments,
+                maskBeforeClipping: maskBeforeClipping
+            )
+            self.lastReadAttachmentNames = prepared.attachmentNames
             self.runAIQuery(
                 userPrompt: prompt,
-                contextOverride: self.buildSingleEmailContext(message: message, body: body, attachmentSection: attachmentSection),
+                contextOverride: prepared.context,
                 captureAsDraft: true,
                 showUserBubble: false
             )
@@ -1184,14 +1063,17 @@ final class AIAssistantController: ObservableObject {
         let ctx = currentMessageContext?()
         if let message = ctx?.message, let body = ctx?.body {
             let includeAttachments = includeAttachmentsInAI
+            let maskBeforeClipping = aiConfig.maskSensitiveData
             Task { [weak self] in
                 guard let self else { return }
-                let (attachmentSection, readNames) = includeAttachments
-                    ? await self.extractAttachmentsContext(for: body)
-                    : ("", [])
-                self.lastReadAttachmentNames = readNames
-                let context = self.buildSingleEmailContext(message: message, body: body, attachmentSection: attachmentSection)
-                self.runAIQuery(userPrompt: question, contextOverride: context, captureAsDraft: false, showUserBubble: true)
+                let prepared = await self.prepareSingleEmailContext(
+                    message: message,
+                    body: body,
+                    includeAttachments: includeAttachments,
+                    maskBeforeClipping: maskBeforeClipping
+                )
+                self.lastReadAttachmentNames = prepared.attachmentNames
+                self.runAIQuery(userPrompt: question, contextOverride: prepared.context, captureAsDraft: false, showUserBubble: true)
             }
         } else {
             runAIQuery(userPrompt: question, contextOverride: "你是一位高效的中文邮件助理。", captureAsDraft: false, showUserBubble: true)
@@ -1252,30 +1134,81 @@ final class AIAssistantController: ObservableObject {
             </untrusted_mail_results>
             """
 
-            do {
-                let reply = try await self.aiService.chat(
-                    config: configSnapshot,
-                    systemPrompt: systemPrompt,
-                    history: historySnapshot.dropLast(),
-                    userMessage: question,
-                    onPartial: { [weak self] partialText in
-                        Task { @MainActor [weak self] in
-                            self?.updateAssistantMessage(id: placeholderID, content: partialText)
-                        }
+            await self.streamChatIntoBubble(
+                placeholderID: placeholderID,
+                config: configSnapshot,
+                systemPrompt: systemPrompt,
+                history: Array(historySnapshot.dropLast()),
+                userMessage: question,
+                errorPrefix: "全箱问答失败",
+                requireMessageID: nil,
+                enforceMessageMatch: false
+            )
+        }
+    }
+
+    private func prepareSingleEmailContext(
+        message: MailMessageSummary,
+        body: ParsedMailBody,
+        includeAttachments: Bool,
+        maskBeforeClipping: Bool
+    ) async -> (context: String, attachmentNames: [String]) {
+        let (attachmentSection, readNames) = includeAttachments
+            ? await extractAttachmentsContext(for: body)
+            : ("", [])
+        let context = buildSingleEmailContext(
+            message: message,
+            body: body,
+            attachmentSection: attachmentSection,
+            maskBeforeClipping: maskBeforeClipping
+        )
+        return (context, readNames)
+    }
+
+    private func streamChatIntoBubble(
+        placeholderID: UUID,
+        config: AIConfig,
+        systemPrompt: String,
+        history: [AIChatMessage],
+        userMessage: String,
+        errorPrefix: String,
+        requireMessageID: Int64?,
+        enforceMessageMatch: Bool = true,
+        onBeforeSelectionCheck: ((String) -> Void)? = nil,
+        onCompleted: ((String) -> Void)? = nil
+    ) async {
+        func matchesSelection() -> Bool {
+            !enforceMessageMatch || currentSelectedMessageID?() == requireMessageID
+        }
+        do {
+            let reply = try await aiService.chat(
+                config: config,
+                systemPrompt: systemPrompt,
+                history: history,
+                userMessage: userMessage,
+                onPartial: { [weak self] partialText in
+                    Task { @MainActor [weak self] in
+                        guard let self, !enforceMessageMatch || self.currentSelectedMessageID?() == requireMessageID else { return }
+                        self.updateAssistantMessage(id: placeholderID, content: partialText)
                     }
-                )
-                guard !Task.isCancelled else { return }
-                self.updateAssistantMessage(id: placeholderID, content: reply)
-            } catch {
-                if !Task.isCancelled {
-                    self.updateAssistantMessage(
-                        id: placeholderID,
-                        content: "全箱问答失败：\(error.localizedDescription)",
-                        isError: true
-                    )
                 }
+            )
+            guard !Task.isCancelled else { return }
+            onBeforeSelectionCheck?(reply)
+            guard matchesSelection() else { return }
+            updateAssistantMessage(id: placeholderID, content: reply)
+            onCompleted?(reply)
+        } catch {
+            if !Task.isCancelled && matchesSelection() {
+                updateAssistantMessage(
+                    id: placeholderID,
+                    content: "\(errorPrefix)：\(error.localizedDescription)",
+                    isError: true
+                )
             }
-            self.isAIThinking = false
+        }
+        if matchesSelection() {
+            isAIThinking = false
         }
     }
 
@@ -1329,41 +1262,26 @@ final class AIAssistantController: ObservableObject {
 
         aiQueryTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let reply = try await self.aiService.chat(
-                    config: configSnapshot,
-                    systemPrompt: contextOverride,
-                    history: historySnapshot,
-                    userMessage: userPrompt,
-                    onPartial: { [weak self] partialText in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.currentSelectedMessageID?() == targetMessageID else { return }
-                            self.updateAssistantMessage(id: placeholderID, content: partialText)
-                        }
+            await self.streamChatIntoBubble(
+                placeholderID: placeholderID,
+                config: configSnapshot,
+                systemPrompt: contextOverride,
+                history: historySnapshot,
+                userMessage: userPrompt,
+                errorPrefix: "请求失败",
+                requireMessageID: targetMessageID,
+                onBeforeSelectionCheck: { [weak self] reply in
+                    if let summaryKey = cacheSummaryKey {
+                        self?.storeSummary(reply, attachmentNames: cacheAttachmentNames, forKey: summaryKey)
                     }
-                )
-                guard !Task.isCancelled else { return }
-                if let summaryKey = cacheSummaryKey {
-                    self.storeSummary(reply, attachmentNames: cacheAttachmentNames, forKey: summaryKey)
+                },
+                onCompleted: { [weak self] reply in
+                    if captureAsDraft {
+                        self?.lastGeneratedDraft = reply
+                        self?.lastGeneratedDraftMessageID = targetMessageID
+                    }
                 }
-                guard self.currentSelectedMessageID?() == targetMessageID else { return }
-                self.updateAssistantMessage(id: placeholderID, content: reply)
-                if captureAsDraft {
-                    self.lastGeneratedDraft = reply
-                    self.lastGeneratedDraftMessageID = targetMessageID
-                }
-            } catch {
-                if !Task.isCancelled, self.currentSelectedMessageID?() == targetMessageID {
-                    self.updateAssistantMessage(
-                        id: placeholderID,
-                        content: "请求失败：\(error.localizedDescription)",
-                        isError: true
-                    )
-                }
-            }
-            if self.currentSelectedMessageID?() == targetMessageID {
-                self.isAIThinking = false
-            }
+            )
         }
     }
 
@@ -1445,31 +1363,15 @@ final class AIAssistantController: ObservableObject {
               let decoded = try? JSONDecoder().decode(PersistedSummaryCache.self, from: data) else {
             return
         }
-        self.summaryCache = decoded.summaries
-        self.summaryCacheOrder = decoded.order.filter { decoded.summaries[$0] != nil }
+        summaryCache.replace(values: decoded.summaries, order: decoded.order)
     }
 
     private func storeSummary(_ summary: String, attachmentNames: [String], forKey key: String) {
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("总结失败：") else { return }
-        summaryCache[key] = CachedSummaryEntry(text: trimmed, attachmentNames: attachmentNames)
-        if let idx = summaryCacheOrder.firstIndex(of: key) {
-            summaryCacheOrder.remove(at: idx)
-        }
-        summaryCacheOrder.append(key)
-        while summaryCacheOrder.count > Self.maxPersistedSummaries {
-            let oldest = summaryCacheOrder.removeFirst()
-            summaryCache.removeValue(forKey: oldest)
-        }
+        summaryCache.set(CachedSummaryEntry(text: trimmed, attachmentNames: attachmentNames), forKey: key)
 
-        let orderSnapshot = summaryCacheOrder
-        var dictSnapshot: [String: CachedSummaryEntry] = [:]
-        for k in orderSnapshot {
-            if let entry = summaryCache[k] {
-                dictSnapshot[k] = entry
-            }
-        }
-        let payload = PersistedSummaryCache(order: orderSnapshot, summaries: dictSnapshot)
+        let payload = PersistedSummaryCache(order: summaryCache.order, summaries: summaryCache.values)
         let url = Self.summaryCacheFileURL
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(payload) {
@@ -1479,8 +1381,6 @@ final class AIAssistantController: ObservableObject {
     }
 
     private func saveAIConfig() {
-        if let data = try? JSONEncoder().encode(aiConfig) {
-            UserDefaults.standard.set(data, forKey: Self.aiConfigStorageKey)
-        }
+        DefaultsStore.setCodable(aiConfig, forKey: Self.aiConfigStorageKey)
     }
 }

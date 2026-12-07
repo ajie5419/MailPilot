@@ -21,7 +21,6 @@ final class SenderAvatarLoader: ObservableObject {
         }
     }
     @Published private(set) var images: [String: NSImage] = [:]
-    private var customImages: [String: NSImage] = [:]
     private var inFlight: Set<String> = []
     private var pendingImages: [String: NSImage] = [:]
     private var pendingFailed: [String] = []
@@ -35,24 +34,6 @@ final class SenderAvatarLoader: ObservableObject {
         return URLSession(configuration: config)
     }()
 
-    func customIcon(at path: String?) -> NSImage? {
-        guard let path, !path.isEmpty else { return nil }
-        if let cached = customImages[path] {
-            return cached
-        }
-        guard let img = NSImage(contentsOfFile: path) else { return nil }
-        if customImages.count >= 50 {
-            customImages.removeAll(keepingCapacity: true)
-        }
-        customImages[path] = img
-        return img
-    }
-
-    func invalidateCustomIcon(at path: String?) {
-        guard let path else { return }
-        customImages.removeValue(forKey: path)
-        objectWillChange.send()
-    }
     private var failedDomains: Set<String> = []
     private let cacheDirectory: URL
 

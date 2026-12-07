@@ -1,31 +1,7 @@
 import Foundation
 import Security
 
-public struct OAuthTokenBundle: Codable, Sendable, Equatable {
-    public let accessToken: String
-    public let refreshToken: String?
-    public let expiresAt: Date?
-    public let accountLabel: String?
-
-    public init(
-        accessToken: String,
-        refreshToken: String? = nil,
-        expiresAt: Date? = nil,
-        accountLabel: String? = nil
-    ) {
-        self.accessToken = accessToken
-        self.refreshToken = refreshToken
-        self.expiresAt = expiresAt
-        self.accountLabel = accountLabel
-    }
-
-    public var isExpired: Bool {
-        guard let expiresAt else { return false }
-        return Date() >= expiresAt.addingTimeInterval(-60)
-    }
-}
-
-/// Stores OAuth tokens and secrets in macOS Keychain rather than plaintext UserDefaults.
+/// Stores credentials and secrets in macOS Keychain rather than plaintext UserDefaults.
 public enum KeychainStore {
     private static let serviceName = "com.mailpilot.app.ai-auth"
 
@@ -77,16 +53,6 @@ public enum KeychainStore {
             kSecAttrAccount as String: account
         ]
         SecItemDelete(query as CFDictionary)
-    }
-
-    public static func saveToken(_ bundle: OAuthTokenBundle, account: String) throws {
-        let data = try JSONEncoder().encode(bundle)
-        try save(data, account: account)
-    }
-
-    public static func loadToken(account: String) -> OAuthTokenBundle? {
-        guard let data = load(account: account) else { return nil }
-        return try? JSONDecoder().decode(OAuthTokenBundle.self, from: data)
     }
 }
 

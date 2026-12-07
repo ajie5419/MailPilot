@@ -27,9 +27,6 @@ extension SettingsView {
                                 AccountLogoView(
                                     accountID: group.id,
                                     email: group.email,
-                                    customIconPath: group.customIconPath,
-                                    presetLogoID: group.presetLogoID,
-                                    sfSymbolName: group.sfSymbolName,
                                     fallbackColor: viewModel.accountBadgeColor(for: group.id),
                                     size: 16
                                 )
@@ -112,56 +109,15 @@ extension SettingsView {
 
                             Divider()
 
-                            // 3. Account Icon
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("账户图标")
-                                        .font(.callout.weight(.medium))
-                                    Text("显示在侧边栏和账户列表中")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                AccountLogoView(
-                                    accountID: activeGroup.id,
-                                    email: activeGroup.email,
-                                    customIconPath: activeGroup.customIconPath,
-                                    presetLogoID: activeGroup.presetLogoID,
-                                    sfSymbolName: activeGroup.sfSymbolName,
-                                    fallbackColor: viewModel.accountBadgeColor(for: activeGroup.id),
-                                    size: 26
+                            // 3. Default Send Account
+                            settingsToggleRow(
+                                title: "设为默认发件账户",
+                                subtitle: "在「全部收件箱」里写邮件时使用",
+                                isOn: Binding(
+                                    get: { viewModel.defaultSendAccountID.uppercased() == activeGroup.id.uppercased() },
+                                    set: { isOn in viewModel.defaultSendAccountID = isOn ? activeGroup.id : "" }
                                 )
-                                Button("选择图标...") {
-                                    viewModel.openIconPicker(for: activeGroup)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-
-                            Divider()
-
-                            // 4. Default Send Account
-                            HStack(spacing: 16) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("设为默认发件账户")
-                                        .font(.callout.weight(.medium))
-                                    Text("在「全部收件箱」里写邮件时使用")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Toggle(
-                                    "",
-                                    isOn: Binding(
-                                        get: { viewModel.defaultSendAccountID.uppercased() == activeGroup.id.uppercased() },
-                                        set: { isOn in
-                                            viewModel.defaultSendAccountID = isOn ? activeGroup.id : ""
-                                        }
-                                    )
-                                )
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                            }
+                            )
 
                             Divider()
 
@@ -202,16 +158,11 @@ extension SettingsView {
     var tagSettingsContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsCard {
-                Toggle(isOn: $viewModel.tagSettings.isEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("启用智能邮件标签")
-                            .font(.callout.weight(.medium))
-                        Text("根据发件人与主题零延迟自动归类，在邮件列表与左侧边栏展示")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
+                settingsToggleRow(
+                    title: "启用智能邮件标签",
+                    subtitle: "根据发件人与主题零延迟自动归类，在邮件列表与左侧边栏展示",
+                    isOn: $viewModel.tagSettings.isEnabled
+                )
             }
 
             if viewModel.tagSettings.isEnabled {

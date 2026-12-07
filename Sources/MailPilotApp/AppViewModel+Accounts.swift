@@ -4,15 +4,11 @@ import Foundation
 import MailPilotCore
 #endif
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct AccountMailboxGroup: Identifiable, Hashable {
     let id: String
     let title: String
     let email: String?
-    let customIconPath: String?
-    let presetLogoID: String?
-    let sfSymbolName: String?
     let mailboxes: [MailboxInfo]
 
     var totalUnread: Int {
@@ -47,18 +43,6 @@ extension AppViewModel {
         return cachedAccountLookup[key]?.email
     }
 
-    func accountCustomIconPath(for accountID: String) -> String? {
-        cachedAccountLookup[accountID.uppercased()]?.customIconPath
-    }
-
-    func accountPresetLogoID(for accountID: String) -> String? {
-        cachedAccountLookup[accountID.uppercased()]?.presetLogoID
-    }
-
-    func accountSFSymbolName(for accountID: String) -> String? {
-        cachedAccountLookup[accountID.uppercased()]?.sfSymbolName
-    }
-
     func accountBadgeColor(for accountID: String) -> Color {
         let key = accountID.uppercased()
         if let color = cachedAccountLookup[key]?.color {
@@ -80,107 +64,8 @@ extension AppViewModel {
         accountCustomizations[key] = current
     }
 
-    func openIconPicker(for group: AccountMailboxGroup) {
-        let custom = customization(for: group.id)
-        iconPickerState = AccountIconPickerState(
-            accountID: group.id,
-            email: group.email,
-            customIconPath: custom.customIconPath,
-            presetLogoID: custom.presetLogoID,
-            sfSymbolName: custom.sfSymbolName
-        )
-        showIconPickerSheet = true
-    }
-
-    func pickCustomIconForPicker() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let sourceURL = panel.url else { return }
-
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let iconsDir = appSupport.appendingPathComponent("MailPilot/AccountIcons", isDirectory: true)
-        try? FileManager.default.createDirectory(at: iconsDir, withIntermediateDirectories: true)
-
-        let ext = sourceURL.pathExtension.isEmpty ? "png" : sourceURL.pathExtension
-        let safeKey = iconPickerState.accountID.uppercased().replacingOccurrences(of: "/", with: "_")
-        let destURL = iconsDir.appendingPathComponent("\(safeKey)-\(Int(Date().timeIntervalSince1970)).\(ext)")
-        do {
-            try FileManager.default.copyItem(at: sourceURL, to: destURL)
-            iconPickerState.customIconPath = destURL.path
-            iconPickerState.presetLogoID = nil
-            iconPickerState.sfSymbolName = nil
-            SenderAvatarLoader.shared.invalidateCustomIcon(at: destURL.path)
-        } catch {
-            showToast("读取图标失败：\(error.localizedDescription)")
-        }
-    }
-
-    func saveIconPickerSelection() {
-        let acctID = iconPickerState.accountID
-        let oldPath = customization(for: acctID).customIconPath
-        let newPath = iconPickerState.customIconPath
-        updateCustomization(for: acctID) {
-            $0.customIconPath = newPath
-            $0.presetLogoID = iconPickerState.presetLogoID
-            $0.sfSymbolName = iconPickerState.sfSymbolName
-        }
-        if let oldPath, oldPath != newPath {
-            try? FileManager.default.removeItem(atPath: oldPath)
-            SenderAvatarLoader.shared.invalidateCustomIcon(at: oldPath)
-        }
-        showIconPickerSheet = false
-        showToast("已保存账户图标")
-    }
-
-    func pickCustomIcon(for accountID: String) {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let sourceURL = panel.url else { return }
-
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let iconsDir = appSupport.appendingPathComponent("MailPilot/AccountIcons", isDirectory: true)
-        try? FileManager.default.createDirectory(at: iconsDir, withIntermediateDirectories: true)
-
-        let ext = sourceURL.pathExtension.isEmpty ? "png" : sourceURL.pathExtension
-        let safeKey = accountID.uppercased().replacingOccurrences(of: "/", with: "_")
-        let destURL = iconsDir.appendingPathComponent("\(safeKey)-\(Int(Date().timeIntervalSince1970)).\(ext)")
-        do {
-            try FileManager.default.copyItem(at: sourceURL, to: destURL)
-            let oldPath = customization(for: accountID).customIconPath
-            updateCustomization(for: accountID) { $0.customIconPath = destURL.path }
-            if let oldPath, oldPath != destURL.path {
-                try? FileManager.default.removeItem(atPath: oldPath)
-                SenderAvatarLoader.shared.invalidateCustomIcon(at: oldPath)
-            }
-            SenderAvatarLoader.shared.invalidateCustomIcon(at: destURL.path)
-            showToast("已更新账户图标")
-        } catch {
-            showToast("保存图标失败：\(error.localizedDescription)")
-        }
-    }
-
-    func clearCustomIcon(for accountID: String) {
-        let oldPath = customization(for: accountID).customIconPath
-        updateCustomization(for: accountID) { $0.customIconPath = nil }
-        if let oldPath {
-            try? FileManager.default.removeItem(atPath: oldPath)
-            SenderAvatarLoader.shared.invalidateCustomIcon(at: oldPath)
-        }
-        showToast("已恢复默认服务商图标")
-    }
-
     func saveAccountCustomizations() {
-        if let data = try? JSONEncoder().encode(accountCustomizations) {
-            UserDefaults.standard.set(data, forKey: Self.accountCustomizationsKey)
-        }
+        DefaultsStore.setCodable(accountCustomizations, forKey: Self.accountCustomizationsKey)
     }
 
     // MARK: - Sender Resolution & Account Sync
@@ -325,9 +210,6 @@ extension AppViewModel {
             let color = palette[idx % palette.count]
             let custom = accountCustomizations[key]
             let customSidebar = custom?.sidebarName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let iconPath = custom?.customIconPath
-            let presetLogo = custom?.presetLogoID
-            let sfSymbol = custom?.sfSymbolName
 
             if key == "LOCAL" {
                 continue
@@ -342,9 +224,6 @@ extension AppViewModel {
                         id: key,
                         title: finalTitle,
                         email: emailOpt,
-                        customIconPath: iconPath,
-                        presetLogoID: presetLogo,
-                        sfSymbolName: sfSymbol,
                         mailboxes: sortedItems
                     )
                 )
@@ -352,9 +231,6 @@ extension AppViewModel {
                     title: finalTitle,
                     shortName: finalShort,
                     email: emailOpt,
-                    customIconPath: iconPath,
-                    presetLogoID: presetLogo,
-                    sfSymbolName: sfSymbol,
                     color: color
                 )
             } else {
@@ -364,9 +240,6 @@ extension AppViewModel {
                         id: key,
                         title: fallbackTitle,
                         email: nil,
-                        customIconPath: iconPath,
-                        presetLogoID: presetLogo,
-                        sfSymbolName: sfSymbol,
                         mailboxes: sortedItems
                     )
                 )
@@ -374,9 +247,6 @@ extension AppViewModel {
                     title: fallbackTitle,
                     shortName: fallbackTitle,
                     email: nil,
-                    customIconPath: iconPath,
-                    presetLogoID: presetLogo,
-                    sfSymbolName: sfSymbol,
                     color: color
                 )
                 anonymousIndex += 1

@@ -20,10 +20,7 @@ public enum AIServiceError: LocalizedError, Sendable {
     }
 }
 
-/// Unified AI router supporting:
-/// 1. Local subscription CLIs (Claude Code / Codex / Gemini)
-/// 2. Standard OAuth 2.0 PKCE browser sign-in (tokens persisted in macOS Keychain)
-/// 3. Direct OpenAI-compatible API Key / local Ollama endpoints
+/// Unified AI router supporting ChatGPT subscription and OpenAI-compatible API Key / local Ollama endpoints.
 public struct AIService: Sendable {
     public struct ContextBudget: Sendable, Equatable {
         public let maxHistoryMessages: Int
@@ -160,32 +157,6 @@ public struct AIService: Sendable {
                 model: config.chatGPTModel ?? "", instructions: processedSystem,
                 history: processedHistory, message: processedUser, onPartial: onPartial
             )
-        case .subscriptionCLI:
-            let combinedPrompt = buildCombinedPrompt(
-                systemPrompt: processedSystem,
-                history: processedHistory,
-                userMessage: processedUser
-            )
-            return try await SubscriptionCLIBridge.runChat(
-                provider: config.cliProvider,
-                customBinaryPath: config.cliCustomPath,
-                modelOverride: config.cliModelOverride,
-                prompt: combinedPrompt,
-                onPartial: onPartial
-            )
-
-        case .oauthPKCE:
-            let tokenBundle = try await OAuthSubscriptionManager.refreshTokenIfNeeded(config: config.oauth)
-            return try await callOpenAICompatible(
-                baseURL: config.oauth.apiBaseURL,
-                apiKey: tokenBundle.accessToken,
-                model: config.oauth.model,
-                systemPrompt: processedSystem,
-                history: processedHistory,
-                userMessage: processedUser,
-                onPartial: onPartial
-            )
-
         case .apiKey:
             return try await callOpenAICompatible(
                 baseURL: config.baseURL,
@@ -197,29 +168,6 @@ public struct AIService: Sendable {
                 onPartial: onPartial
             )
         }
-    }
-
-    private func buildCombinedPrompt(
-        systemPrompt: String,
-        history: [AIChatMessage],
-        userMessage: String
-    ) -> String {
-        var sections: [String] = []
-        sections.append("### 系统上下文\n\(systemPrompt)")
-        if !history.isEmpty {
-            let transcript = history.map { msg -> String in
-                let speaker: String
-                switch msg.role {
-                case .user: speaker = "用户"
-                case .assistant: speaker = "助手"
-                case .system: speaker = "系统"
-                }
-                return "\(speaker)：\(msg.content)"
-            }.joined(separator: "\n\n")
-            sections.append("### 对话历史\n\(transcript)")
-        }
-        sections.append("### 当前请求\n\(userMessage)")
-        return sections.joined(separator: "\n\n")
     }
 
     private func callOpenAICompatible(

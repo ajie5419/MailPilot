@@ -212,21 +212,29 @@ final class NotchOTPController: NSObject {
         dismiss(messageID: messageID)
     }
 
+    private func cancelPendingTasks(includeTearDown: Bool, includeAutoDismiss: Bool = true) {
+        expandTask?.cancel(); expandTask = nil
+        copyFollowUpTask?.cancel(); copyFollowUpTask = nil
+        if includeAutoDismiss { autoDismissTask?.cancel(); autoDismissTask = nil }
+        if includeTearDown { tearDownTask?.cancel(); tearDownTask = nil }
+    }
+
+    private func resetDisplayedState(clearRecentlyCopied: Bool = true) {
+        state.items.removeAll()
+        state.currentIndex = 0
+        state.copiedItemID = nil
+        state.copyFailedItemID = nil
+        state.isHovering = false
+        if clearRecentlyCopied { recentlyCopiedMessageIDs.removeAll() }
+    }
+
     func dismiss() {
-        expandTask?.cancel()
-        expandTask = nil
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
-        copyFollowUpTask?.cancel()
-        copyFollowUpTask = nil
+        cancelPendingTasks(includeTearDown: false)
         state.isHovering = false
 
         guard let panel, panel.isVisible else {
             tearDownPanelContent()
-            state.items.removeAll()
-            state.currentIndex = 0
-            state.copiedItemID = nil
-            state.copyFailedItemID = nil
+            resetDisplayedState(clearRecentlyCopied: false)
             return
         }
 
@@ -239,31 +247,14 @@ final class NotchOTPController: NSObject {
             try? await Task.sleep(for: .milliseconds(340))
             guard !Task.isCancelled, let self, !self.state.isExpanded else { return }
             self.tearDownPanelContent()
-            self.state.items.removeAll()
-            self.state.currentIndex = 0
-            self.state.copiedItemID = nil
-            self.state.copyFailedItemID = nil
-            self.state.isHovering = false
-            self.recentlyCopiedMessageIDs.removeAll()
+            self.resetDisplayedState()
         }
     }
 
     func dismissImmediately() {
-        expandTask?.cancel()
-        expandTask = nil
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
-        tearDownTask?.cancel()
-        tearDownTask = nil
-        copyFollowUpTask?.cancel()
-        copyFollowUpTask = nil
+        cancelPendingTasks(includeTearDown: true)
         state.isExpanded = false
-        state.isHovering = false
-        state.items.removeAll()
-        state.currentIndex = 0
-        state.copiedItemID = nil
-        state.copyFailedItemID = nil
-        recentlyCopiedMessageIDs.removeAll()
+        resetDisplayedState()
         tearDownPanelContent()
         stopObservingScreenChanges()
     }
@@ -273,13 +264,7 @@ final class NotchOTPController: NSObject {
     private func present(item: NotchOTPItem) {
         guard let targetScreen = resolveTargetScreen() else { return }
         let metrics = NotchDisplayMetrics.resolve(for: targetScreen)
-
-        expandTask?.cancel()
-        expandTask = nil
-        tearDownTask?.cancel()
-        tearDownTask = nil
-        copyFollowUpTask?.cancel()
-        copyFollowUpTask = nil
+        cancelPendingTasks(includeTearDown: true, includeAutoDismiss: false)
 
         state.metrics = metrics
         state.copiedItemID = nil
@@ -689,14 +674,7 @@ private struct NotchOTPView: View {
                 // Top wings flanking the physical camera housing (never obscured by the hardware notch).
                 HStack(spacing: 0) {
                     HStack(spacing: 6) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                .fill(BrandPalette.coralGradient)
-                                .frame(width: 18, height: 18)
-                            Image(systemName: "key.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
+                        otpBadgeIcon(size: 18, iconSize: 9.5, cornerRadius: 5.5)
 
                         Text("验证码")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -754,14 +732,7 @@ private struct NotchOTPView: View {
         let height = state.metrics.expandedBodyHeight
 
         return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(BrandPalette.coralGradient)
-                    .frame(width: 34, height: 34)
-                Image(systemName: "key.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-            }
+            otpBadgeIcon(size: 34, iconSize: 14, cornerRadius: 10)
 
             otpContentRow(for: item, compact: true)
 
@@ -880,34 +851,36 @@ private struct NotchOTPView: View {
         }
     }
 
+    private func otpBadgeIcon(size: CGFloat, iconSize: CGFloat, cornerRadius: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(BrandPalette.coralGradient)
+                .frame(width: size, height: size)
+            Image(systemName: "key.fill")
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(.white)
+        }
+    }
+
+    private func stepButton(_ systemName: String, delta: Int) -> some View {
+        Button { onStepIndex(delta) } label: {
+            Image(systemName: systemName)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(.white.opacity(0.70))
+                .frame(width: 14, height: 14)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var stackSwitcher: some View {
         HStack(spacing: 3) {
-            Button {
-                onStepIndex(-1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.70))
-                    .frame(width: 14, height: 14)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
+            stepButton("chevron.left", delta: -1)
             Text("\(state.currentIndex + 1)/\(state.items.count)")
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.75))
                 .monospacedDigit()
-
-            Button {
-                onStepIndex(1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.70))
-                    .frame(width: 14, height: 14)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            stepButton("chevron.right", delta: 1)
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 2.5)

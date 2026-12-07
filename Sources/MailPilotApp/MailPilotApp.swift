@@ -281,7 +281,6 @@ final class MailPilotAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
     func setSettingsWindowVisible(_ visible: Bool, viewModel: AppViewModel) {
         boundViewModel = viewModel
         if !visible {
-            viewModel.showIconPickerSheet = false
             if let window = settingsWindow {
                 if let sheet = window.attachedSheet {
                     window.endSheet(sheet)
@@ -332,7 +331,6 @@ final class MailPilotAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
             let delegate = SettingsWindowDelegate { [weak viewModel] in
                 MainActor.assumeIsolated {
-                    viewModel?.showIconPickerSheet = false
                     viewModel?.showSettings = false
                     MailPilotAppDelegate.shared?.detachHiddenSettingsContentIfIdle()
                 }

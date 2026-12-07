@@ -34,9 +34,6 @@ struct SettingsView: View {
             ai.refreshAuthStatuses()
             viewModel.refreshNotificationStatus()
         }
-        .sheet(isPresented: $viewModel.showIconPickerSheet) {
-            AccountIconPickerSheet(viewModel: viewModel)
-        }
     }
 
     // MARK: - Translucent Glass Sidebar (Canapé-inspired grouped icon badges)
@@ -214,49 +211,32 @@ struct SettingsView: View {
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: $viewModel.notchOTPEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("收到验证码时在刘海屏内直接显示")
-                                .font(.callout.weight(.medium))
-                            Text("无需切换当前窗口，直接在顶部刘海区域展开验证码，点击复制并自动标记已读（无刘海显示器自动切换为顶部胶囊）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    settingsToggleRow(
+                        title: "收到验证码时在刘海屏内直接显示",
+                        subtitle: "无需切换当前窗口，直接在顶部刘海区域展开验证码，点击复制并自动标记已读（无刘海显示器自动切换为顶部胶囊）",
+                        isOn: $viewModel.notchOTPEnabled
+                    )
 
                     Divider()
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("刘海验证码实时预览")
-                                .font(.callout)
-                            Text("支持悬停暂停倒计时、多条验证码切换，复制时不会抢占当前浏览器焦点")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("预览刘海弹窗") {
-                            viewModel.previewNotchVerificationCode()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    settingsActionRow(
+                        title: "刘海验证码实时预览",
+                        subtitle: "支持悬停暂停倒计时、多条验证码切换，复制时不会抢占当前浏览器焦点",
+                        buttonTitle: "预览刘海弹窗",
+                        prominent: true
+                    ) {
+                        viewModel.previewNotchVerificationCode()
                     }
                 }
             }
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: $viewModel.notificationsEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("由 MailPilot 弹出新邮件桌面横幅")
-                                .font(.callout.weight(.medium))
-                            Text("自动识别验证码并在通知中展示，点击通知直达对应邮件")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    settingsToggleRow(
+                        title: "由 MailPilot 弹出新邮件桌面横幅",
+                        subtitle: "自动识别验证码并在通知中展示，点击通知直达对应邮件",
+                        isOn: $viewModel.notificationsEnabled
+                    )
 
                     Divider()
 
@@ -269,51 +249,34 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("发送测试通知") {
-                            viewModel.sendTestNotification()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("系统通知设置") {
-                            viewModel.openNotificationSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        Button("发送测试通知") { viewModel.sendTestNotification() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("系统通知设置") { viewModel.openNotificationSettings() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                 }
             }
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: $viewModel.showMenuBarExtra) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("在顶部菜单栏显示千纸鹤图标与未读数")
-                                .font(.callout.weight(.medium))
-                            Text("左键打开毛玻璃迷你收件箱，随时浏览未读、快速写信或一键回主窗口")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    settingsToggleRow(
+                        title: "在顶部菜单栏显示千纸鹤图标与未读数",
+                        subtitle: "左键打开毛玻璃迷你收件箱，随时浏览未读、快速写信或一键回主窗口",
+                        isOn: $viewModel.showMenuBarExtra
+                    )
 
                     Divider()
 
-                    Toggle(
+                    settingsToggleRow(
+                        title: "登录 macOS 时自动启动 MailPilot",
+                        subtitle: "使用系统原生 ServiceManagement 注册，随时可在系统设置 → 登录项中管理",
                         isOn: Binding(
                             get: { viewModel.launchAtLoginEnabled },
                             set: { viewModel.setLaunchAtLogin($0) }
                         )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("登录 macOS 时自动启动 MailPilot")
-                                .font(.callout.weight(.medium))
-                            Text("使用系统原生 ServiceManagement 注册，随时可在系统设置 → 登录项中管理")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    )
                 }
             }
 
@@ -457,32 +420,22 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: $viewModel.blockRemoteImages) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("默认拦截邮件远程图片与外部资源")
-                                .font(.callout.weight(.medium))
-                            Text("防止追踪像素泄露 IP 与阅读时间；内嵌截图（cid:）仍正常显示，单封邮件可按需临时放行")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    settingsToggleRow(
+                        title: "默认拦截邮件远程图片与外部资源",
+                        subtitle: "防止追踪像素泄露 IP 与阅读时间；内嵌截图（cid:）仍正常显示，单封邮件可按需临时放行",
+                        isOn: $viewModel.blockRemoteImages
+                    )
 
                     Divider()
 
-                    Toggle(isOn: Binding(
-                        get: { viewModel.allowOnlineBrandAvatars },
-                        set: { viewModel.allowOnlineBrandAvatars = $0 }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("允许联网获取发件人品牌头像")
-                                .font(.callout.weight(.medium))
-                            Text("关闭时仅使用本地字母头像与内置品牌图标，不向第三方图标服务外发发件人域名")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    settingsToggleRow(
+                        title: "允许联网获取发件人品牌头像",
+                        subtitle: "关闭时仅使用本地字母头像与内置品牌图标，不向第三方图标服务外发发件人域名",
+                        isOn: Binding(
+                            get: { viewModel.allowOnlineBrandAvatars },
+                            set: { viewModel.allowOnlineBrandAvatars = $0 }
+                        )
+                    )
 
                     Divider()
 
@@ -525,38 +478,22 @@ struct SettingsView: View {
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("完全磁盘访问权限")
-                                .font(.callout.weight(.medium))
-                            Text("用于严格只读访问 ~/Library/Mail 原生邮件索引与正文")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("前往设置") {
-                            viewModel.openFullDiskAccessSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    settingsActionRow(
+                        title: "完全磁盘访问权限",
+                        subtitle: "用于严格只读访问 ~/Library/Mail 原生邮件索引与正文",
+                        buttonTitle: "前往设置"
+                    ) {
+                        viewModel.openFullDiskAccessSettings()
                     }
 
                     Divider()
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("自动化控制「邮件」App")
-                                .font(.callout.weight(.medium))
-                            Text("用于自动标记已读、添加旗标、创建回复草稿及触发收信")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("前往设置") {
-                            viewModel.openAutomationSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    settingsActionRow(
+                        title: "自动化控制「邮件」App",
+                        subtitle: "用于自动标记已读、添加旗标、创建回复草稿及触发收信",
+                        buttonTitle: "前往设置"
+                    ) {
+                        viewModel.openAutomationSettings()
                     }
                 }
             }
@@ -595,35 +532,19 @@ struct SettingsView: View {
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Label("开源仓库与更新日志", systemImage: "chevron.left.forwardslash.chevron.right")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        Link(destination: URL(string: "https://github.com/ajie5419/MailPilot")!) {
-                            HStack(spacing: 4) {
-                                Text("GitHub")
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .font(.callout)
-                        }
-                    }
-
+                    settingsLinkRow(
+                        title: "开源仓库与更新日志",
+                        systemImage: "chevron.left.forwardslash.chevron.right",
+                        linkTitle: "GitHub",
+                        urlString: "https://github.com/ajie5419/MailPilot"
+                    )
                     Divider()
-
-                    HStack {
-                        Label("问题反馈与功能建议", systemImage: "bubble.left.and.exclamationmark.bubble.right")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        Link(destination: URL(string: "https://github.com/ajie5419/MailPilot/issues")!) {
-                            HStack(spacing: 4) {
-                                Text("提交 Issue")
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .font(.callout)
-                        }
-                    }
+                    settingsLinkRow(
+                        title: "问题反馈与功能建议",
+                        systemImage: "bubble.left.and.exclamationmark.bubble.right",
+                        linkTitle: "提交 Issue",
+                        urlString: "https://github.com/ajie5419/MailPilot/issues"
+                    )
                 }
             }
         }
@@ -650,6 +571,64 @@ struct SettingsView: View {
             radius: 10,
             y: 3
         )
+    }
+
+    func settingsToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.switch)
+    }
+
+    @ViewBuilder
+    func settingsActionRow(
+        title: String,
+        subtitle: String,
+        buttonTitle: String,
+        prominent: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(prominent ? .callout : .callout.weight(.medium))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if prominent {
+                Button(buttonTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else {
+                Button(buttonTitle, action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func settingsLinkRow(title: String, systemImage: String, linkTitle: String, urlString: String) -> some View {
+        HStack {
+            Label(title, systemImage: systemImage)
+                .font(.callout.weight(.medium))
+            Spacer()
+            Link(destination: URL(string: urlString)!) {
+                HStack(spacing: 4) {
+                    Text(linkTitle)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .font(.callout)
+            }
+        }
     }
 
     func labeledField(_ title: String, text: Binding<String>) -> some View {

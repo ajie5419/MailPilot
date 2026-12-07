@@ -27,19 +27,7 @@ extension AppViewModel {
             pendingReadOriginals[rowID] = (message: old, isInbox: isInbox)
         }
         localListMutationVersion &+= 1
-        let updated = MailMessageSummary(
-            id: old.id,
-            messageIDHeader: old.messageIDHeader,
-            subject: old.subject,
-            senderAddress: old.senderAddress,
-            senderName: old.senderName,
-            dateReceived: old.dateReceived,
-            isRead: isRead,
-            isFlagged: old.isFlagged,
-            mailboxID: old.mailboxID,
-            mailboxName: old.mailboxName,
-            accountID: old.accountID
-        )
+        let updated = old.with(isRead: isRead)
         messages[idx] = updated
         applyOptimisticMenuBarPreviewMutation(updatedMessage: updated, removedRowID: isRead ? rowID : nil, forceInbox: forceInbox)
         adjustLocalUnreadCount(for: old, delta: isRead ? -1 : 1, forceInbox: forceInbox)
@@ -226,20 +214,7 @@ extension AppViewModel {
             if fallbackIsRead {
                 applyOptimisticMenuBarPreviewMutation(updatedMessage: nil, removedRowID: rowID)
             } else if let original, original.isInbox {
-                let restoredUnread = MailMessageSummary(
-                    id: original.message.id,
-                    messageIDHeader: original.message.messageIDHeader,
-                    subject: original.message.subject,
-                    senderAddress: original.message.senderAddress,
-                    senderName: original.message.senderName,
-                    dateReceived: original.message.dateReceived,
-                    isRead: false,
-                    isFlagged: original.message.isFlagged,
-                    mailboxID: original.message.mailboxID,
-                    mailboxName: original.message.mailboxName,
-                    accountID: original.message.accountID
-                )
-                applyOptimisticMenuBarPreviewMutation(updatedMessage: restoredUnread, removedRowID: nil, forceInbox: true)
+                applyOptimisticMenuBarPreviewMutation(updatedMessage: original.message.with(isRead: false), removedRowID: nil, forceInbox: true)
             }
         }
         if showMenuBarExtra {
@@ -349,130 +324,80 @@ extension AppViewModel {
     }
 
     func batchArchiveSelected() {
-        let targets = messages.filter { selectedMessageIDs.contains($0.id) }
-        guard !targets.isEmpty else { return }
-        let ids = targets.map(\.id)
-        for id in ids {
-            pendingRemovedIDs.insert(id)
-            removeMessageLocally(rowID: id)
-        }
-        localListMutationVersion &+= 1
-        selectedMessageIDs = selectedMessageID.map { [$0] } ?? []
-
-        Task { [weak self] in
-            guard let self else { return }
-            var failed = 0
-            for id in ids {
-                do {
-                    try await MailAppleScriptBridge.archiveMessage(rowID: id)
-                } catch {
-                    failed += 1
-                }
-            }
-            if failed == 0 {
-                self.showToast("已批量归档 \(ids.count) 封邮件", actionTitle: "撤销", duration: 5.0) { [weak self] in
-                    self?.undoMoveToInbox(rowIDs: ids)
-                }
-            } else {
-                self.showToast("批量归档完成（\(failed) 封失败）")
-            }
-            try? await Task.sleep(for: .milliseconds(450))
-            for id in ids {
-                self.pendingRemovedIDs.remove(id)
-            }
-            self.localListMutationVersion &+= 1
-            self.refreshNow()
-        }
+        let ids = messages.filter { selectedMessageIDs.contains($0.id) }.map(\.id)
+        performOptimisticRemoval(rowIDs: ids, isDelete: false, isBatch: true)
     }
 
     func batchDeleteSelected() {
-        let targets = messages.filter { selectedMessageIDs.contains($0.id) }
-        guard !targets.isEmpty else { return }
-        let ids = targets.map(\.id)
+        let ids = messages.filter { selectedMessageIDs.contains($0.id) }.map(\.id)
+        performOptimisticRemoval(rowIDs: ids, isDelete: true, isBatch: true)
+    }
+
+    func deleteMessage(_ message: MailMessageSummary) {
+        performOptimisticRemoval(rowIDs: [message.id], isDelete: true, isBatch: false)
+    }
+
+    func archiveMessage(_ message: MailMessageSummary) {
+        performOptimisticRemoval(rowIDs: [message.id], isDelete: false, isBatch: false)
+    }
+
+    private func performOptimisticRemoval(rowIDs ids: [Int64], isDelete: Bool, isBatch: Bool) {
+        guard !ids.isEmpty else { return }
         for id in ids {
             pendingRemovedIDs.insert(id)
             removeMessageLocally(rowID: id)
         }
         localListMutationVersion &+= 1
-        selectedMessageIDs = selectedMessageID.map { [$0] } ?? []
+        if isBatch {
+            selectedMessageIDs = selectedMessageID.map { [$0] } ?? []
+        }
 
         Task { [weak self] in
             guard let self else { return }
+            var succeededIDs: [Int64] = []
+            var firstError: Error?
             var failed = 0
-            var deletedIDs: [Int64] = []
             for id in ids {
                 do {
-                    try await MailAppleScriptBridge.deleteMessage(rowID: id)
-                    deletedIDs.append(id)
+                    if isDelete {
+                        try await MailAppleScriptBridge.deleteMessage(rowID: id)
+                    } else {
+                        try await MailAppleScriptBridge.archiveMessage(rowID: id)
+                    }
+                    succeededIDs.append(id)
                 } catch {
                     failed += 1
+                    if firstError == nil { firstError = error }
                 }
             }
-            if !deletedIDs.isEmpty {
-                await self.bodyIndex.deleteRowIDs(deletedIDs)
+            if isDelete && !succeededIDs.isEmpty {
+                await self.bodyIndex.deleteRowIDs(succeededIDs)
             }
             if failed == 0 {
-                self.showToast("已批量删除 \(ids.count) 封邮件", actionTitle: "撤销", duration: 5.0) { [weak self] in
-                    self?.undoMoveToInbox(rowIDs: deletedIDs)
+                let title: String
+                if isBatch {
+                    title = isDelete ? "已批量删除 \(ids.count) 封邮件" : "已批量归档 \(ids.count) 封邮件"
+                } else {
+                    title = isDelete ? "已移入废纸篓" : "已归档"
                 }
-            } else {
-                self.showToast("批量删除完成（\(failed) 封失败）")
+                self.showToast(title, actionTitle: "撤销", duration: 5.0) { [weak self] in
+                    self?.undoMoveToInbox(rowIDs: succeededIDs)
+                }
+            } else if isBatch {
+                let verb = isDelete ? "批量删除" : "批量归档"
+                self.showToast("\(verb)完成（\(failed) 封失败）")
+            } else if let firstError {
+                let verb = isDelete ? "删除" : "归档"
+                self.showToast("\(verb)失败：\(firstError.localizedDescription)")
             }
-            try? await Task.sleep(for: .milliseconds(450))
+            if failed == 0 || isBatch {
+                try? await Task.sleep(for: .milliseconds(450))
+            }
             for id in ids {
                 self.pendingRemovedIDs.remove(id)
             }
             self.localListMutationVersion &+= 1
             self.refreshNow()
-        }
-    }
-
-    func deleteMessage(_ message: MailMessageSummary) {
-        pendingRemovedIDs.insert(message.id)
-        removeMessageLocally(rowID: message.id)
-        localListMutationVersion &+= 1
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await MailAppleScriptBridge.deleteMessage(rowID: message.id)
-                await self.bodyIndex.deleteRowIDs([message.id])
-                self.showToast("已移入废纸篓", actionTitle: "撤销", duration: 5.0) { [weak self] in
-                    self?.undoMoveToInbox(rowIDs: [message.id])
-                }
-                try? await Task.sleep(for: .milliseconds(450))
-                self.pendingRemovedIDs.remove(message.id)
-                self.localListMutationVersion &+= 1
-                self.refreshNow()
-            } catch {
-                self.pendingRemovedIDs.remove(message.id)
-                self.localListMutationVersion &+= 1
-                self.refreshNow()
-                self.showToast("删除失败：\(error.localizedDescription)")
-            }
-        }
-    }
-
-    func archiveMessage(_ message: MailMessageSummary) {
-        pendingRemovedIDs.insert(message.id)
-        removeMessageLocally(rowID: message.id)
-        localListMutationVersion &+= 1
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await MailAppleScriptBridge.archiveMessage(rowID: message.id)
-                self.showToast("已归档", actionTitle: "撤销", duration: 5.0) { [weak self] in
-                    self?.undoMoveToInbox(rowIDs: [message.id])
-                }
-                try? await Task.sleep(for: .milliseconds(450))
-                self.pendingRemovedIDs.remove(message.id)
-                self.localListMutationVersion &+= 1
-                self.refreshNow()
-            } catch {
-                self.pendingRemovedIDs.remove(message.id)
-                self.localListMutationVersion &+= 1
-                self.refreshNow()
-                self.showToast("归档失败：\(error.localizedDescription)")
-            }
         }
     }
 
