@@ -9,6 +9,19 @@ public enum IndexingBodyResult: Sendable {
     case parsed(plainText: String, attachmentNames: [String], fileMTime: Double)
 }
 
+/// Lightweight OTP scan result that avoids HTML `cid:` image inlining and external attachment scans.
+public struct QuickVerificationCodeResult: Sendable, Equatable {
+    public let code: String?
+    public let loadStatus: MailBodyLoadStatus
+    public let isPartial: Bool
+
+    public init(code: String?, loadStatus: MailBodyLoadStatus, isPartial: Bool) {
+        self.code = code
+        self.loadStatus = loadStatus
+        self.isPartial = isPartial
+    }
+}
+
 /// Parses Apple Mail `.emlx` files into readable plain text and extracts verification codes.
 public actor EmlxParser {
     private static let maxPathCacheEntries = 512
@@ -65,6 +78,26 @@ public actor EmlxParser {
                 )
             }
             return parsed
+        }
+    }
+
+    /// Fast verification-code extraction for Notch HUD, notifications, and menu bar previews:
+    /// maps raw bytes, extracts plain text only (skipping `cid:` base64 inlining and external attachment I/O),
+    /// and scans at most the first 24 KB of text where OTP codes appear.
+    public func loadVerificationCodeQuick(for rowID: Int64) -> QuickVerificationCodeResult {
+        guard let filePath = locateEmlxPath(rowID: rowID) else {
+            return QuickVerificationCodeResult(code: nil, loadStatus: .missing, isPartial: false)
+        }
+        let isPartial = filePath.hasSuffix(".partial.emlx")
+        return autoreleasepool {
+            let fileURL = URL(fileURLWithPath: filePath)
+            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+                return QuickVerificationCodeResult(code: nil, loadStatus: .failed, isPartial: isPartial)
+            }
+            let plainText = Self.parsePlainTextOnly(data)
+            let scanWindow = plainText.count > 24_000 ? String(plainText.prefix(24_000)) : plainText
+            let code = Self.extractVerificationCode(from: scanWindow)
+            return QuickVerificationCodeResult(code: code, loadStatus: .ready, isPartial: isPartial)
         }
     }
 

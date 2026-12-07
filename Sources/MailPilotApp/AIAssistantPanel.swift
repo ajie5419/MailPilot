@@ -46,17 +46,6 @@ struct AIAssistantPanel: View {
             HStack(spacing: 6) {
                 Menu {
                     Section("当前模式模型") {
-                        if ai.aiConfig.authMode == .subscriptionCLI {
-                            Button {
-                                ai.selectModel("")
-                            } label: {
-                                if ai.aiConfig.cliModelOverride.isEmpty {
-                                    Label("默认模型（跟随订阅）", systemImage: "checkmark")
-                                } else {
-                                    Text("默认模型（跟随订阅）")
-                                }
-                            }
-                        }
                         ForEach(ai.availableModels) { option in
                             Button {
                                 ai.selectModel(option.id)
@@ -79,31 +68,14 @@ struct AIAssistantPanel: View {
 
                     Divider()
 
-                    Section("快捷切换订阅 / 通道") {
-                        Button("ChatGPT 订阅（浏览器登录）") {
-                            ai.aiConfig.authMode = .chatGPT
-                        }
-                        ForEach(SubscriptionCLIProvider.allCases) { provider in
-                            Button {
-                                ai.switchCLIProvider(provider)
-                            } label: {
-                                let installed = ai.cliStatuses.first(where: { $0.provider == provider })?.isInstalled == true
-                                let suffix = installed ? "" : "（未安装）"
-                                if ai.aiConfig.authMode == .subscriptionCLI && ai.aiConfig.cliProvider == provider {
-                                    Label("\(provider.shortBadge)\(suffix)", systemImage: "checkmark")
-                                } else {
-                                    Text("\(provider.shortBadge)\(suffix)")
-                                }
-                            }
-                        }
-
+                    Section("快捷切换模式") {
                         Button {
-                            ai.aiConfig.authMode = .oauthPKCE
+                            ai.aiConfig.authMode = .chatGPT
                         } label: {
-                            if ai.aiConfig.authMode == .oauthPKCE {
-                                Label("浏览器 OAuth 登录", systemImage: "checkmark")
+                            if ai.aiConfig.authMode == .chatGPT {
+                                Label("ChatGPT 订阅（浏览器登录）", systemImage: "checkmark")
                             } else {
-                                Text("浏览器 OAuth 登录")
+                                Text("ChatGPT 订阅（浏览器登录）")
                             }
                         }
 
@@ -322,7 +294,7 @@ struct AIAssistantPanel: View {
                                         .help("复制结果")
                                     }
 
-                                    MarkdownBlockView(text: msg.content)
+                                    MarkdownTextView(text: msg.content)
                                 }
                                 .padding(14)
                                 .frame(maxWidth: .infinity, alignment: .leading)

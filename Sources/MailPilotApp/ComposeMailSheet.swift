@@ -166,6 +166,23 @@ struct ComposeDraftState {
     var exceedsRecommendedAttachmentLimit: Bool {
         totalAttachmentBytes > Self.recommendedMaxTotalBytes
     }
+
+    subscript(_ field: ComposeRecipientField) -> String {
+        get {
+            switch field {
+            case .to: return toText
+            case .cc: return ccText
+            case .bcc: return bccText
+            }
+        }
+        set {
+            switch field {
+            case .to: toText = newValue
+            case .cc: ccText = newValue
+            case .bcc: bccText = newValue
+            }
+        }
+    }
 }
 
 private final class ComposeDropTargetState: ObservableObject {
@@ -306,39 +323,10 @@ struct ComposeMailSheet: View {
                         Divider().padding(.leading, 72)
                     }
 
-                    composeRow(label: "收件人") {
-                        TextField("输入姓名或邮箱，多个请用逗号分隔", text: $compose.draft.toText)
-                            .textFieldStyle(.plain)
-                            .focused($focusedRecipientField, equals: .to)
-                            .disabled(compose.draft.isSending)
-                            .onChange(of: compose.draft.toText) { _, newValue in
-                                if focusedRecipientField == .to {
-                                    compose.updateRecipientSuggestions(for: .to, text: newValue)
-                                }
-                            }
-                            .onSubmit {
-                                compose.acceptFirstContactSuggestion(for: .to)
-                            }
-                    }
-                    if compose.activeRecipientField == .to && !compose.contactSuggestions.isEmpty {
-                        contactSuggestionsStrip(for: .to)
-                    }
+                    recipientRow(.to, label: "收件人", placeholder: "输入姓名或邮箱，多个请用逗号分隔")
                     Divider().padding(.leading, 72)
 
-                    composeRow(label: "抄送") {
-                        TextField("可选，多个邮箱请用逗号分隔", text: $compose.draft.ccText)
-                            .textFieldStyle(.plain)
-                            .focused($focusedRecipientField, equals: .cc)
-                            .disabled(compose.draft.isSending)
-                            .onChange(of: compose.draft.ccText) { _, newValue in
-                                if focusedRecipientField == .cc {
-                                    compose.updateRecipientSuggestions(for: .cc, text: newValue)
-                                }
-                            }
-                            .onSubmit {
-                                compose.acceptFirstContactSuggestion(for: .cc)
-                            }
-
+                    recipientRow(.cc, label: "抄送", placeholder: "可选，多个邮箱请用逗号分隔") {
                         if !compose.draft.showBCCField && compose.draft.bccText.isEmpty {
                             Button {
                                 compose.draft.showBCCField = true
@@ -353,29 +341,10 @@ struct ComposeMailSheet: View {
                             .help("添加密送（BCC）收件人")
                         }
                     }
-                    if compose.activeRecipientField == .cc && !compose.contactSuggestions.isEmpty {
-                        contactSuggestionsStrip(for: .cc)
-                    }
 
                     if compose.draft.showBCCField || !compose.draft.bccText.isEmpty {
                         Divider().padding(.leading, 72)
-                        composeRow(label: "密送") {
-                            TextField("可选，收件人彼此不可见", text: $compose.draft.bccText)
-                                .textFieldStyle(.plain)
-                                .focused($focusedRecipientField, equals: .bcc)
-                                .disabled(compose.draft.isSending)
-                                .onChange(of: compose.draft.bccText) { _, newValue in
-                                    if focusedRecipientField == .bcc {
-                                        compose.updateRecipientSuggestions(for: .bcc, text: newValue)
-                                    }
-                                }
-                                .onSubmit {
-                                    compose.acceptFirstContactSuggestion(for: .bcc)
-                                }
-                        }
-                        if compose.activeRecipientField == .bcc && !compose.contactSuggestions.isEmpty {
-                            contactSuggestionsStrip(for: .bcc)
-                        }
+                        recipientRow(.bcc, label: "密送", placeholder: "可选，收件人彼此不可见")
                     }
 
                     Divider().padding(.leading, 72)
@@ -390,13 +359,7 @@ struct ComposeMailSheet: View {
                 .background(.background)
                 .onChange(of: focusedRecipientField) { _, newField in
                     if let newField {
-                        let text: String
-                        switch newField {
-                        case .to: text = compose.draft.toText
-                        case .cc: text = compose.draft.ccText
-                        case .bcc: text = compose.draft.bccText
-                        }
-                        compose.updateRecipientSuggestions(for: newField, text: text)
+                        compose.updateRecipientSuggestions(for: newField, text: compose.draft[newField])
                     } else {
                         compose.clearContactSuggestions()
                     }
@@ -767,7 +730,8 @@ struct ComposeMailSheet: View {
     }
 
     private func attachmentChip(_ item: ComposeAttachmentItem) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let colors = chipColors(for: item.status)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
                 attachmentLeadingIcon(for: item)
 
@@ -820,10 +784,10 @@ struct ComposeMailSheet: View {
                 .frame(height: 2.5)
             }
         }
-        .background(chipBackgroundColor(for: item.status), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(colors.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(chipBorderColor(for: item.status), lineWidth: 0.8)
+                .strokeBorder(colors.border, lineWidth: 0.8)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .help(attachmentTooltip(for: item))
@@ -842,9 +806,10 @@ struct ComposeMailSheet: View {
                 .foregroundStyle(.red)
                 .frame(width: 18, height: 18)
         case .ready, .attached:
-            Image(systemName: iconForExtension(item.fileExtension))
+            let style = AttachmentFileAppearance.style(for: item.fileExtension)
+            Image(systemName: style.icon)
                 .font(.system(size: 13))
-                .foregroundStyle(colorForExtension(item.fileExtension))
+                .foregroundStyle(style.color)
                 .frame(width: 18, height: 18)
         }
     }
@@ -888,25 +853,11 @@ struct ComposeMailSheet: View {
         }
     }
 
-    private func chipBackgroundColor(for status: ComposeAttachmentStatus) -> Color {
+    private func chipColors(for status: ComposeAttachmentStatus) -> (fill: Color, border: Color) {
         switch status {
-        case .failed:
-            return Color.red.opacity(0.08)
-        case .preparing, .attaching:
-            return Color.accentColor.opacity(0.06)
-        case .ready, .attached:
-            return Color(nsColor: .controlBackgroundColor)
-        }
-    }
-
-    private func chipBorderColor(for status: ComposeAttachmentStatus) -> Color {
-        switch status {
-        case .failed:
-            return Color.red.opacity(0.45)
-        case .preparing, .attaching:
-            return Color.accentColor.opacity(0.35)
-        case .ready, .attached:
-            return Color.primary.opacity(0.12)
+        case .failed: return (Color.red.opacity(0.08), Color.red.opacity(0.45))
+        case .preparing, .attaching: return (Color.accentColor.opacity(0.06), Color.accentColor.opacity(0.35))
+        case .ready, .attached: return (Color(nsColor: .controlBackgroundColor), Color.primary.opacity(0.12))
         }
     }
 
@@ -915,8 +866,7 @@ struct ComposeMailSheet: View {
         case .preparing(let progress, let detail):
             return "\(item.filename) · \(detail) \(Int((progress * 100).rounded()))%"
         case .ready:
-            let size = item.formattedSize ?? "未知大小"
-            return "\(item.filename)（\(size)）· 已校验就绪\n\(item.url.path)"
+            return "\(item.filename)（\(item.formattedSize ?? "未知大小")）· 已校验就绪\n\(item.url.path)"
         case .attaching:
             return "\(item.filename) · 正在交给系统 Mail.app 附加…"
         case .attached:
@@ -926,27 +876,34 @@ struct ComposeMailSheet: View {
         }
     }
 
-    private func iconForExtension(_ ext: String) -> String {
-        switch ext {
-        case "pdf": return "doc.richtext.fill"
-        case "doc", "docx", "pages": return "doc.text.fill"
-        case "xls", "xlsx", "csv", "numbers": return "tablecells.fill"
-        case "ppt", "pptx", "key": return "play.rectangle.fill"
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return "photo.fill"
-        case "zip", "rar", "7z", "tar", "gz": return "archivebox.fill"
-        default: return "doc.fill"
+    @ViewBuilder
+    private func recipientRow<Trailing: View>(
+        _ field: ComposeRecipientField,
+        label: String,
+        placeholder: String,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) -> some View {
+        let binding = Binding<String>(
+            get: { compose.draft[field] },
+            set: { compose.draft[field] = $0 }
+        )
+        composeRow(label: label) {
+            TextField(placeholder, text: binding)
+                .textFieldStyle(.plain)
+                .focused($focusedRecipientField, equals: field)
+                .disabled(compose.draft.isSending)
+                .onChange(of: compose.draft[field]) { _, newValue in
+                    if focusedRecipientField == field {
+                        compose.updateRecipientSuggestions(for: field, text: newValue)
+                    }
+                }
+                .onSubmit {
+                    compose.acceptFirstContactSuggestion(for: field)
+                }
+            trailing()
         }
-    }
-
-    private func colorForExtension(_ ext: String) -> Color {
-        switch ext {
-        case "pdf": return .red
-        case "doc", "docx", "pages": return .blue
-        case "xls", "xlsx", "csv", "numbers": return .green
-        case "ppt", "pptx", "key": return .orange
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return .purple
-        case "zip", "rar", "7z", "tar", "gz": return .brown
-        default: return .secondary
+        if compose.activeRecipientField == field && !compose.contactSuggestions.isEmpty {
+            contactSuggestionsStrip(for: field)
         }
     }
 

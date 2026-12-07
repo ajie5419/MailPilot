@@ -1,17 +1,29 @@
+import Darwin
 import Foundation
 import SQLite3
 
 /// Strictly read-only reader for Apple Mail's `Envelope Index` SQLite database.
 /// Never writes to SQLite directly to avoid corrupting Mail.app's sync state.
 public final class EnvelopeIndexReader: @unchecked Sendable {
-    public let mailVersionURL: URL
-    public let databaseURL: URL
-    private let schemaLock = NSLock()
-    private var cachedMessageColumns: Set<String>?
-    private var cachedLabelTableResolved = false
-    private var cachedLabelTable: LabelTableInfo?
-    private var cachedAttachmentTableResolved = false
-    private var cachedAttachmentMessageCol: String?
+    public struct ChangeSignature: Equatable, Sendable {
+        public let maxRowID: Int64
+        public let messageCount: Int64
+        public let unreadCount: Int64
+        public let flaggedCount: Int64
+        public let mailboxChecksum: Int64
+        public let labelsCount: Int64
+        public let labelsChecksum: Int64
+    }
+
+    public struct MessagePage: Sendable {
+        public let messages: [MailMessageSummary]
+        public let hasMore: Bool
+
+        public init(messages: [MailMessageSummary], hasMore: Bool) {
+            self.messages = messages
+            self.hasMore = hasMore
+        }
+    }
 
     private struct LabelTableInfo {
         let tableName: String
@@ -19,9 +31,37 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         let mailboxColumn: String
     }
 
+    private struct MessageQuerySchema {
+        let hasDeleted: Bool
+        let dateCol: String
+        let msgIDExpr: String
+    }
+
+    public let mailVersionURL: URL
+    public let databaseURL: URL
+
+    private let dbLock = NSLock()
+    private var pooledDB: OpaquePointer?
+    private var pooledInode: UInt64?
+
+    private let schemaLock = NSLock()
+    private var cachedTableColumns: [String: Set<String>] = [:]
+    private var cachedLabelTableResolved = false
+    private var cachedLabelTable: LabelTableInfo?
+    private var cachedAttachmentTableResolved = false
+    private var cachedAttachmentMessageCol: String?
+    private var mailboxMetaCache: [String: (displayName: String, accountID: String)] = [:]
+
     public init(mailVersionURL: URL, databaseURL: URL) {
         self.mailVersionURL = mailVersionURL
         self.databaseURL = databaseURL
+    }
+
+    deinit {
+        if let db = pooledDB {
+            sqlite3_close(db)
+            pooledDB = nil
+        }
     }
 
     /// Discovers the highest `~/Library/Mail/V*` directory containing `MailData/Envelope Index`.
@@ -50,8 +90,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         let versionDirs = contents
             .filter { $0.lastPathComponent.hasPrefix("V") }
             .compactMap { url -> (Int, URL)? in
-                let numStr = String(url.lastPathComponent.dropFirst())
-                guard let num = Int(numStr) else { return nil }
+                guard let num = Int(url.lastPathComponent.dropFirst()) else { return nil }
                 return (num, url)
             }
             .sorted { $0.0 > $1.0 }
@@ -68,75 +107,134 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         throw MailAccessError.mailDirectoryNotFound
     }
 
-    public func fetchMailboxes() throws -> [MailboxInfo] {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
-
-        let sql: String
-        if let labelTable = inspectLabelTable(db: db) {
-            // Gmail/IMAP multi-label messages may live in `[Gmail]/All Mail` as their primary `m.mailbox`
-            // while referencing `INBOX` / `Starred` / custom folders via the `labels` join table.
-            sql = """
-            SELECT mb.ROWID,
-                   COALESCE(mb.url, ''),
-                   COALESCE(u.cnt, 0) AS unread_count
-            FROM mailboxes mb
-            LEFT JOIN (
-                SELECT mailbox_id, COUNT(DISTINCT msg_id) AS cnt
-                FROM (
-                    SELECT m.mailbox AS mailbox_id, m.ROWID AS msg_id
-                    FROM messages m
-                    WHERE COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0
-                    UNION ALL
-                    SELECT l.\(labelTable.mailboxColumn) AS mailbox_id, m.ROWID AS msg_id
-                    FROM \(labelTable.tableName) l
-                    JOIN messages m ON m.ROWID = l.\(labelTable.messageColumn)
-                    WHERE COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0
-                )
-                GROUP BY mailbox_id
-            ) u ON u.mailbox_id = mb.ROWID
-            ORDER BY unread_count DESC, mb.ROWID ASC;
+    /// Sub-millisecond aggregate signature used to skip redundant full list reloads on no-op WAL heartbeats.
+    public func fetchChangeSignature() throws -> ChangeSignature {
+        try withReadOnlyDB { db in
+            let cols = inspectColumns(db: db, table: "messages")
+            let labelTable = inspectLabelTable(db: db)
+            let deletedWhere = cols.contains("deleted") ? "WHERE COALESCE(deleted, 0) = 0" : ""
+            // Weight each mailbox assignment by (ROWID & 65535) + 1 so moving a read, unflagged message
+            // between folders—or swapping two messages across folders—invalidates the signature.
+            let mailboxChecksumExpr = cols.contains("mailbox")
+                ? "COALESCE(SUM(COALESCE(mailbox, 0) * ((ROWID & 65535) + 1)), 0)"
+                : "0"
+            let sql = """
+            SELECT COALESCE(MAX(ROWID), 0),
+                   COUNT(*),
+                   COALESCE(SUM(CASE WHEN COALESCE(read, 0) = 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN COALESCE(flagged, 0) != 0 THEN 1 ELSE 0 END), 0),
+                   \(mailboxChecksumExpr)
+            FROM messages
+            \(deletedWhere);
             """
-        } else {
-            sql = """
-            SELECT mb.ROWID,
-                   COALESCE(mb.url, ''),
-                   COALESCE(SUM(CASE WHEN m.ROWID IS NOT NULL AND COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0 THEN 1 ELSE 0 END), 0) AS unread_count
-            FROM mailboxes mb
-            LEFT JOIN messages m ON m.mailbox = mb.ROWID
-            GROUP BY mb.ROWID
-            ORDER BY unread_count DESC, mb.ROWID ASC;
-            """
-        }
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        var results: [MailboxInfo] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = sqlite3_column_int64(stmt, 0)
-            let url = columnText(stmt, 1)
-            let unread = Int(sqlite3_column_int64(stmt, 2))
-            let displayName = Self.humanizeMailboxURL(url)
-            if !displayName.isEmpty && !Self.isInternalUUIDFolder(displayName) {
-                let accountID = Self.extractAccountID(from: url)
-                let sortOrder = Self.mailboxSortOrder(displayName: displayName)
-                results.append(
-                    MailboxInfo(
-                        id: id,
-                        url: url,
-                        accountID: accountID,
-                        displayName: displayName,
-                        unreadCount: unread,
-                        sortOrder: sortOrder
-                    )
-                )
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
+            let maxRowID: Int64
+            let messageCount: Int64
+            let unreadCount: Int64
+            let flaggedCount: Int64
+            let mailboxChecksum: Int64
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                maxRowID = sqlite3_column_int64(stmt, 0)
+                messageCount = sqlite3_column_int64(stmt, 1)
+                unreadCount = sqlite3_column_int64(stmt, 2)
+                flaggedCount = sqlite3_column_int64(stmt, 3)
+                mailboxChecksum = sqlite3_column_int64(stmt, 4)
+            } else {
+                maxRowID = 0; messageCount = 0; unreadCount = 0; flaggedCount = 0; mailboxChecksum = 0
             }
+
+            var labelsCount: Int64 = 0
+            var labelsChecksum: Int64 = 0
+            if let labelTable {
+                let labelSQL = """
+                SELECT COUNT(*),
+                       COALESCE(SUM(COALESCE(\(labelTable.mailboxColumn), 0) * ((\(labelTable.messageColumn) & 65535) + 1)), 0)
+                FROM \(labelTable.tableName);
+                """
+                let labelStmt = try prepareStatement(labelSQL, on: db)
+                defer { sqlite3_finalize(labelStmt) }
+                if sqlite3_step(labelStmt) == SQLITE_ROW {
+                    labelsCount = sqlite3_column_int64(labelStmt, 0)
+                    labelsChecksum = sqlite3_column_int64(labelStmt, 1)
+                }
+            }
+
+            return ChangeSignature(
+                maxRowID: maxRowID,
+                messageCount: messageCount,
+                unreadCount: unreadCount,
+                flaggedCount: flaggedCount,
+                mailboxChecksum: mailboxChecksum,
+                labelsCount: labelsCount,
+                labelsChecksum: labelsChecksum
+            )
         }
-        return results
+    }
+
+    public func fetchMailboxes() throws -> [MailboxInfo] {
+        try withReadOnlyDB { db in
+            let sql: String
+            if let labelTable = inspectLabelTable(db: db) {
+                // Gmail/IMAP multi-label messages may live in `[Gmail]/All Mail` as their primary `m.mailbox`
+                // while referencing `INBOX` / `Starred` / custom folders via the `labels` join table.
+                sql = """
+                SELECT mb.ROWID,
+                       COALESCE(mb.url, ''),
+                       COALESCE(u.cnt, 0) AS unread_count
+                FROM mailboxes mb
+                LEFT JOIN (
+                    SELECT mailbox_id, COUNT(DISTINCT msg_id) AS cnt
+                    FROM (
+                        SELECT m.mailbox AS mailbox_id, m.ROWID AS msg_id
+                        FROM messages m
+                        WHERE COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0
+                        UNION ALL
+                        SELECT l.\(labelTable.mailboxColumn) AS mailbox_id, m.ROWID AS msg_id
+                        FROM \(labelTable.tableName) l
+                        JOIN messages m ON m.ROWID = l.\(labelTable.messageColumn)
+                        WHERE COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0
+                    )
+                    GROUP BY mailbox_id
+                ) u ON u.mailbox_id = mb.ROWID
+                ORDER BY unread_count DESC, mb.ROWID ASC;
+                """
+            } else {
+                sql = """
+                SELECT mb.ROWID,
+                       COALESCE(mb.url, ''),
+                       COALESCE(SUM(CASE WHEN m.ROWID IS NOT NULL AND COALESCE(m.read, 0) = 0 AND COALESCE(m.deleted, 0) = 0 THEN 1 ELSE 0 END), 0) AS unread_count
+                FROM mailboxes mb
+                LEFT JOIN messages m ON m.mailbox = mb.ROWID
+                GROUP BY mb.ROWID
+                ORDER BY unread_count DESC, mb.ROWID ASC;
+                """
+            }
+
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
+
+            var results: [MailboxInfo] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let id = sqlite3_column_int64(stmt, 0)
+                let url = columnText(stmt, 1)
+                let unread = Int(sqlite3_column_int64(stmt, 2))
+                let meta = cachedMailboxMeta(for: url)
+                if !meta.displayName.isEmpty && !Self.isInternalUUIDFolder(meta.displayName) {
+                    results.append(
+                        MailboxInfo(
+                            id: id,
+                            url: url,
+                            accountID: meta.accountID,
+                            displayName: meta.displayName,
+                            unreadCount: unread,
+                            sortOrder: Self.mailboxSortOrder(displayName: meta.displayName)
+                        )
+                    )
+                }
+            }
+            return results
+        }
     }
 
     public func fetchMessages(
@@ -150,193 +248,13 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         limit: Int = 150,
         offset: Int = 0
     ) throws -> [MailMessageSummary] {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        try withReadOnlyDB { db in
+            let schema = messageSchema(db: db)
+            let labelTable = inspectLabelTable(db: db)
+            let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
 
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let labelTable = inspectLabelTable(db: db)
-        let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
-        let hasDeleted = messageColumns.contains("deleted")
-        let hasMessageIDHeader = messageColumns.contains("message_id")
-        let hasDateReceived = messageColumns.contains("date_received")
-        let dateCol = hasDateReceived ? "m.date_received" : "m.date_sent"
-        let msgIDExpr = hasMessageIDHeader ? "CAST(m.message_id AS TEXT)" : "NULL"
-
-        var conditions: [String] = []
-        if hasDeleted {
-            conditions.append("COALESCE(m.deleted, 0) = 0")
-        }
-        var bindMailboxTwice = false
-        if mailboxID != nil {
-            if let labelTable {
-                conditions.append("(m.mailbox = ? OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l WHERE l.\(labelTable.messageColumn) = m.ROWID AND l.\(labelTable.mailboxColumn) = ?))")
-                bindMailboxTwice = true
-            } else {
-                conditions.append("m.mailbox = ?")
-            }
-        } else if onlyInbox {
-            // Strictly query all accounts' INBOX only (supports trailing slash, Chinese Inbox URLs,
-            // and Gmail messages whose primary `m.mailbox` is `[Gmail]/All Mail` with an `INBOX` label).
-            let directInbox = Self.inboxURLCondition(alias: "mb")
-            if let labelTable {
-                let labeledInbox = Self.inboxURLCondition(alias: "lmb")
-                conditions.append("(\(directInbox) OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l JOIN mailboxes lmb ON lmb.ROWID = l.\(labelTable.mailboxColumn) WHERE l.\(labelTable.messageColumn) = m.ROWID AND \(labeledInbox)))")
-            } else {
-                conditions.append(directInbox)
-            }
-        } else if !onlyFlagged {
-            // Exclude Junk / Trash / Deleted Messages from tag & cross-mailbox views.
-            conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/junk%'")
-            conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/spam%'")
-            conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/trash%'")
-            conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted%20messages%'")
-            conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted messages%'")
-        }
-        if onlyUnread {
-            conditions.append("COALESCE(m.read, 0) = 0")
-        }
-        if onlyFlagged {
-            conditions.append("COALESCE(m.flagged, 0) != 0")
-        }
-        if onlyWithAttachments, let attachmentMsgCol {
-            conditions.append("EXISTS (SELECT 1 FROM attachments att WHERE att.\(attachmentMsgCol) = m.ROWID)")
-        }
-        if sinceDate != nil {
-            conditions.append("COALESCE(\(dateCol), 0) >= ?")
-        }
-
-        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSearch.isEmpty {
-            conditions.append("(COALESCE(s.subject, '') LIKE ? OR COALESCE(a.address, '') LIKE ? OR COALESCE(a.comment, '') LIKE ?)")
-        }
-
-        let whereClause = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
-
-        let sql = """
-        SELECT m.ROWID,
-               \(msgIDExpr),
-               COALESCE(s.subject, '(无主题)'),
-               COALESCE(a.address, ''),
-               COALESCE(a.comment, ''),
-               COALESCE(\(dateCol), 0),
-               COALESCE(m.read, 0),
-               COALESCE(m.flagged, 0),
-               COALESCE(m.mailbox, 0),
-               COALESCE(mb.url, '')
-        FROM messages m
-        LEFT JOIN subjects s ON m.subject = s.ROWID
-        LEFT JOIN addresses a ON m.sender = a.ROWID
-        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-        \(whereClause)
-        ORDER BY \(dateCol) DESC, m.ROWID DESC
-        LIMIT ? OFFSET ?;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        var bindIdx: Int32 = 1
-        if let mailboxID {
-            sqlite3_bind_int64(stmt, bindIdx, mailboxID)
-            bindIdx += 1
-            if bindMailboxTwice {
-                sqlite3_bind_int64(stmt, bindIdx, mailboxID)
-                bindIdx += 1
-            }
-        }
-        if let sinceDate {
-            sqlite3_bind_double(stmt, bindIdx, sinceDate.timeIntervalSince1970)
-            bindIdx += 1
-        }
-        if !trimmedSearch.isEmpty {
-            let pattern = "%\(trimmedSearch)%"
-            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            for _ in 0..<3 {
-                sqlite3_bind_text(stmt, bindIdx, pattern, -1, transient)
-                bindIdx += 1
-            }
-        }
-        sqlite3_bind_int(stmt, bindIdx, Int32(limit))
-        bindIdx += 1
-        sqlite3_bind_int(stmt, bindIdx, Int32(max(0, offset)))
-
-        var items: [MailMessageSummary] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = sqlite3_column_int64(stmt, 0)
-            let msgIDHeader = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : columnText(stmt, 1)
-            let subject = columnText(stmt, 2)
-            let senderAddress = columnText(stmt, 3)
-            let senderName = columnText(stmt, 4)
-            let timestamp = sqlite3_column_double(stmt, 5)
-            let isRead = sqlite3_column_int64(stmt, 6) != 0
-            let isFlagged = sqlite3_column_int64(stmt, 7) != 0
-            let mbID = sqlite3_column_int64(stmt, 8)
-            let mbURL = columnText(stmt, 9)
-
-            items.append(
-                MailMessageSummary(
-                    id: id,
-                    messageIDHeader: msgIDHeader,
-                    subject: subject,
-                    senderAddress: senderAddress,
-                    senderName: senderName,
-                    dateReceived: Date(timeIntervalSince1970: timestamp),
-                    isRead: isRead,
-                    isFlagged: isFlagged,
-                    mailboxID: mbID,
-                    mailboxName: Self.humanizeMailboxURL(mbURL),
-                    accountID: Self.extractAccountID(from: mbURL)
-                )
-            )
-        }
-        return items
-    }
-
-    /// Fetches message summaries for an explicit set of `ROWID`s (used to hydrate FTS5 body search hits),
-    /// applying the exact same mailbox / Gmail `labels` / inbox / unread / flagged predicates in SQL.
-    /// Pass `maxCount` (e.g. `pageLimit + 1`) to prune rows older than the current top-K cutoff directly in SQL
-    /// without ever missing newer inbox hits hidden behind non-inbox matches.
-    public func fetchMessages(
-        byRowIDs rowIDs: [Int64],
-        mailboxID: Int64? = nil,
-        onlyInbox: Bool = false,
-        onlyUnread: Bool = false,
-        onlyFlagged: Bool = false,
-        onlyWithAttachments: Bool = false,
-        sinceDate: Date? = nil,
-        maxCount: Int? = nil
-    ) throws -> [MailMessageSummary] {
-        guard !rowIDs.isEmpty else { return [] }
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
-
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let labelTable = inspectLabelTable(db: db)
-        let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
-        let hasDeleted = messageColumns.contains("deleted")
-        let hasMessageIDHeader = messageColumns.contains("message_id")
-        let hasDateReceived = messageColumns.contains("date_received")
-        let dateCol = hasDateReceived ? "m.date_received" : "m.date_sent"
-        let msgIDExpr = hasMessageIDHeader ? "CAST(m.message_id AS TEXT)" : "NULL"
-
-        // Process arbitrary numbers of body-search ROWID hits in chunks of 500.
-        // When `maxCount` is set, keep only the newest `maxCount` rows and push the (date, rowid)
-        // cutoff into SQL for subsequent chunks so 50,000 hits never hydrate all 50,000 structs.
-        var items: [MailMessageSummary] = []
-        var seenIDs: Set<Int64> = []
-        let chunkSize = 500
-        var start = 0
-        while start < rowIDs.count {
-            if Task.isCancelled { break }
-            let end = min(start + chunkSize, rowIDs.count)
-            let chunk = Array(rowIDs[start..<end])
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-
-            var conditions: [String] = ["m.ROWID IN (\(placeholders))"]
-            if hasDeleted {
+            var conditions: [String] = []
+            if schema.hasDeleted {
                 conditions.append("COALESCE(m.deleted, 0) = 0")
             }
             var bindMailboxTwice = false
@@ -348,13 +266,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                     conditions.append("m.mailbox = ?")
                 }
             } else if onlyInbox {
-                let directInbox = Self.inboxURLCondition(alias: "mb")
-                if let labelTable {
-                    let labeledInbox = Self.inboxURLCondition(alias: "lmb")
-                    conditions.append("(\(directInbox) OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l JOIN mailboxes lmb ON lmb.ROWID = l.\(labelTable.mailboxColumn) WHERE l.\(labelTable.messageColumn) = m.ROWID AND \(labeledInbox)))")
-                } else {
-                    conditions.append(directInbox)
-                }
+                conditions.append(Self.inboxClause(labelTable: labelTable))
+            } else if !onlyFlagged {
+                Self.appendNonTrashConditions(to: &conditions)
             }
             if onlyUnread {
                 conditions.append("COALESCE(m.read, 0) = 0")
@@ -366,49 +280,26 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 conditions.append("EXISTS (SELECT 1 FROM attachments att WHERE att.\(attachmentMsgCol) = m.ROWID)")
             }
             if sinceDate != nil {
-                conditions.append("COALESCE(\(dateCol), 0) >= ?")
+                conditions.append("COALESCE(\(schema.dateCol), 0) >= ?")
             }
 
-            var cutoffDate: Double?
-            var cutoffID: Int64?
-            if let maxCount, items.count >= maxCount {
-                let last = items[maxCount - 1]
-                cutoffDate = last.dateReceived.timeIntervalSince1970
-                cutoffID = last.id
-                conditions.append("(COALESCE(\(dateCol), 0) > ? OR (COALESCE(\(dateCol), 0) = ? AND m.ROWID > ?))")
+            let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSearch.isEmpty {
+                conditions.append("(COALESCE(s.subject, '') LIKE ? OR COALESCE(a.address, '') LIKE ? OR COALESCE(a.comment, '') LIKE ?)")
             }
 
-            let orderAndLimit = maxCount != nil ? "ORDER BY \(dateCol) DESC, m.ROWID DESC LIMIT ?" : ""
+            let whereClause = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
             let sql = """
-            SELECT m.ROWID,
-                   \(msgIDExpr),
-                   COALESCE(s.subject, '(无主题)'),
-                   COALESCE(a.address, ''),
-                   COALESCE(a.comment, ''),
-                   COALESCE(\(dateCol), 0),
-                   COALESCE(m.read, 0),
-                   COALESCE(m.flagged, 0),
-                   COALESCE(m.mailbox, 0),
-                   COALESCE(mb.url, '')
-            FROM messages m
-            LEFT JOIN subjects s ON m.subject = s.ROWID
-            LEFT JOIN addresses a ON m.sender = a.ROWID
-            LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-            WHERE \(conditions.joined(separator: " AND "))
-            \(orderAndLimit);
+            \(Self.messageSelectFrom(schema: schema))
+            \(whereClause)
+            ORDER BY \(schema.dateCol) DESC, m.ROWID DESC
+            LIMIT ? OFFSET ?;
             """
 
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-            }
+            let stmt = try prepareStatement(sql, on: db)
             defer { sqlite3_finalize(stmt) }
 
             var bindIdx: Int32 = 1
-            for id in chunk {
-                sqlite3_bind_int64(stmt, bindIdx, id)
-                bindIdx += 1
-            }
             if let mailboxID {
                 sqlite3_bind_int64(stmt, bindIdx, mailboxID)
                 bindIdx += 1
@@ -421,85 +312,154 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 sqlite3_bind_double(stmt, bindIdx, sinceDate.timeIntervalSince1970)
                 bindIdx += 1
             }
-            if let cutoffDate, let cutoffID {
-                sqlite3_bind_double(stmt, bindIdx, cutoffDate)
-                bindIdx += 1
-                sqlite3_bind_double(stmt, bindIdx, cutoffDate)
-                bindIdx += 1
-                sqlite3_bind_int64(stmt, bindIdx, cutoffID)
-                bindIdx += 1
+            if !trimmedSearch.isEmpty {
+                let pattern = "%\(trimmedSearch)%"
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                for _ in 0..<3 {
+                    sqlite3_bind_text(stmt, bindIdx, pattern, -1, transient)
+                    bindIdx += 1
+                }
             }
-            if let maxCount {
-                sqlite3_bind_int(stmt, bindIdx, Int32(maxCount))
-            }
+            sqlite3_bind_int(stmt, bindIdx, Int32(limit))
+            bindIdx += 1
+            sqlite3_bind_int(stmt, bindIdx, Int32(max(0, offset)))
 
-            var addedInChunk = false
+            var items: [MailMessageSummary] = []
+            items.reserveCapacity(min(limit, 256))
             while sqlite3_step(stmt) == SQLITE_ROW {
-                let id = sqlite3_column_int64(stmt, 0)
-                guard seenIDs.insert(id).inserted else { continue }
-                let msgIDHeader = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : columnText(stmt, 1)
-                let subject = columnText(stmt, 2)
-                let senderAddress = columnText(stmt, 3)
-                let senderName = columnText(stmt, 4)
-                let timestamp = sqlite3_column_double(stmt, 5)
-                let isRead = sqlite3_column_int64(stmt, 6) != 0
-                let isFlagged = sqlite3_column_int64(stmt, 7) != 0
-                let mbID = sqlite3_column_int64(stmt, 8)
-                let mbURL = columnText(stmt, 9)
-
-                items.append(
-                    MailMessageSummary(
-                        id: id,
-                        messageIDHeader: msgIDHeader,
-                        subject: subject,
-                        senderAddress: senderAddress,
-                        senderName: senderName,
-                        dateReceived: Date(timeIntervalSince1970: timestamp),
-                        isRead: isRead,
-                        isFlagged: isFlagged,
-                        mailboxID: mbID,
-                        mailboxName: Self.humanizeMailboxURL(mbURL),
-                        accountID: Self.extractAccountID(from: mbURL)
-                    )
-                )
-                addedInChunk = true
+                items.append(hydrateMessageSummary(from: stmt))
             }
-
-            if addedInChunk, let maxCount {
-                items.sort {
-                    if $0.dateReceived != $1.dateReceived {
-                        return $0.dateReceived > $1.dateReceived
-                    }
-                    return $0.id > $1.id
-                }
-                if items.count > maxCount {
-                    items.removeSubrange(maxCount...)
-                }
-            }
-            start = end
+            return items
         }
-        items.sort {
-            if $0.dateReceived != $1.dateReceived {
-                return $0.dateReceived > $1.dateReceived
-            }
-            return $0.id > $1.id
-        }
-        return items
     }
 
-    public struct MessagePage: Sendable {
-        public let messages: [MailMessageSummary]
-        public let hasMore: Bool
+    /// Fetches message summaries for an explicit set of `ROWID`s (used to hydrate FTS5 body search hits),
+    /// applying the exact same mailbox / Gmail `labels` / inbox / unread / flagged predicates in SQL.
+    public func fetchMessages(
+        byRowIDs rowIDs: [Int64],
+        mailboxID: Int64? = nil,
+        onlyInbox: Bool = false,
+        onlyUnread: Bool = false,
+        onlyFlagged: Bool = false,
+        onlyWithAttachments: Bool = false,
+        sinceDate: Date? = nil,
+        maxCount: Int? = nil
+    ) throws -> [MailMessageSummary] {
+        guard !rowIDs.isEmpty else { return [] }
+        return try withReadOnlyDB { db in
+            let schema = messageSchema(db: db)
+            let labelTable = inspectLabelTable(db: db)
+            let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
 
-        public init(messages: [MailMessageSummary], hasMore: Bool) {
-            self.messages = messages
-            self.hasMore = hasMore
+            var items: [MailMessageSummary] = []
+            var seenIDs: Set<Int64> = []
+            let chunkSize = 500
+            var start = 0
+            while start < rowIDs.count {
+                if Task.isCancelled { break }
+                let end = min(start + chunkSize, rowIDs.count)
+                let chunk = Array(rowIDs[start..<end])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+
+                var conditions: [String] = ["m.ROWID IN (\(placeholders))"]
+                if schema.hasDeleted {
+                    conditions.append("COALESCE(m.deleted, 0) = 0")
+                }
+                var bindMailboxTwice = false
+                if mailboxID != nil {
+                    if let labelTable {
+                        conditions.append("(m.mailbox = ? OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l WHERE l.\(labelTable.messageColumn) = m.ROWID AND l.\(labelTable.mailboxColumn) = ?))")
+                        bindMailboxTwice = true
+                    } else {
+                        conditions.append("m.mailbox = ?")
+                    }
+                } else if onlyInbox {
+                    conditions.append(Self.inboxClause(labelTable: labelTable))
+                }
+                if onlyUnread {
+                    conditions.append("COALESCE(m.read, 0) = 0")
+                }
+                if onlyFlagged {
+                    conditions.append("COALESCE(m.flagged, 0) != 0")
+                }
+                if onlyWithAttachments, let attachmentMsgCol {
+                    conditions.append("EXISTS (SELECT 1 FROM attachments att WHERE att.\(attachmentMsgCol) = m.ROWID)")
+                }
+                if sinceDate != nil {
+                    conditions.append("COALESCE(\(schema.dateCol), 0) >= ?")
+                }
+
+                var cutoffDate: Double?
+                var cutoffID: Int64?
+                if let maxCount, items.count >= maxCount {
+                    let last = items[maxCount - 1]
+                    cutoffDate = last.dateReceived.timeIntervalSince1970
+                    cutoffID = last.id
+                    conditions.append("(COALESCE(\(schema.dateCol), 0) > ? OR (COALESCE(\(schema.dateCol), 0) = ? AND m.ROWID > ?))")
+                }
+
+                let orderAndLimit = maxCount != nil ? "ORDER BY \(schema.dateCol) DESC, m.ROWID DESC LIMIT ?" : ""
+                let sql = """
+                \(Self.messageSelectFrom(schema: schema))
+                WHERE \(conditions.joined(separator: " AND "))
+                \(orderAndLimit);
+                """
+
+                let stmt = try prepareStatement(sql, on: db)
+                defer { sqlite3_finalize(stmt) }
+
+                var bindIdx: Int32 = 1
+                for id in chunk {
+                    sqlite3_bind_int64(stmt, bindIdx, id)
+                    bindIdx += 1
+                }
+                if let mailboxID {
+                    sqlite3_bind_int64(stmt, bindIdx, mailboxID)
+                    bindIdx += 1
+                    if bindMailboxTwice {
+                        sqlite3_bind_int64(stmt, bindIdx, mailboxID)
+                        bindIdx += 1
+                    }
+                }
+                if let sinceDate {
+                    sqlite3_bind_double(stmt, bindIdx, sinceDate.timeIntervalSince1970)
+                    bindIdx += 1
+                }
+                if let cutoffDate, let cutoffID {
+                    sqlite3_bind_double(stmt, bindIdx, cutoffDate)
+                    bindIdx += 1
+                    sqlite3_bind_double(stmt, bindIdx, cutoffDate)
+                    bindIdx += 1
+                    sqlite3_bind_int64(stmt, bindIdx, cutoffID)
+                    bindIdx += 1
+                }
+                if let maxCount {
+                    sqlite3_bind_int(stmt, bindIdx, Int32(maxCount))
+                }
+
+                var addedInChunk = false
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let id = sqlite3_column_int64(stmt, 0)
+                    guard seenIDs.insert(id).inserted else { continue }
+                    items.append(hydrateMessageSummary(from: stmt))
+                    addedInChunk = true
+                }
+
+                if addedInChunk, let maxCount {
+                    Self.sortMessagesDescending(&items)
+                    if items.count > maxCount {
+                        items.removeSubrange(maxCount...)
+                    }
+                }
+                start = end
+            }
+            Self.sortMessagesDescending(&items)
+            return items
         }
     }
 
     /// Fetches a paginated window of messages, seamlessly merging optional FTS5 body-search hits with SQL
-    /// subject/sender hits in chronological order so pagination (`hasMore`) works identically whether or not
-    /// local body indexing has completed.
+    /// subject/sender hits in chronological order so pagination (`hasMore`) works consistently.
     public func fetchMessagePage(
         mailboxID: Int64? = nil,
         onlyInbox: Bool = false,
@@ -517,9 +477,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         let fetchLimit = safeLimit + 1
         var hasNativeAttachmentTable = false
         if onlyWithAttachments {
-            let probeDB = try openReadOnly()
-            hasNativeAttachmentTable = inspectAttachmentMessageColumn(db: probeDB) != nil
-            sqlite3_close(probeDB)
+            hasNativeAttachmentTable = try withReadOnlyDB { db in
+                inspectAttachmentMessageColumn(db: db) != nil
+            }
         }
         let useFallbackAttachmentFilter = onlyWithAttachments && !hasNativeAttachmentTable
 
@@ -548,8 +508,6 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             let existingIDs = Set(rows.map(\.id))
             let extraIDs = bodyHitIDs.filter { !existingIDs.contains($0) }
             if !extraIDs.isEmpty {
-                // When no post-SQL tag predicate is active, bound hydration strictly to `fetchLimit`
-                // so 50,000 body matches never allocate/sort 50,000 summary objects just to show 200.
                 let extraRows = try fetchMessages(
                     byRowIDs: extraIDs,
                     mailboxID: mailboxID,
@@ -561,12 +519,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                     maxCount: effectivePredicate == nil ? fetchLimit : nil
                 )
                 rows.append(contentsOf: extraRows)
-                rows.sort {
-                    if $0.dateReceived != $1.dateReceived {
-                        return $0.dateReceived > $1.dateReceived
-                    }
-                    return $0.id > $1.id
-                }
+                Self.sortMessagesDescending(&rows)
             }
         }
 
@@ -590,125 +543,69 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
     /// Returns the subset of `candidates` that still exist (and are not deleted) in `Envelope Index`.
     public func existingRowIDs(in candidates: [Int64]) throws -> Set<Int64> {
         guard !candidates.isEmpty else { return [] }
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        return try withReadOnlyDB { db in
+            let messageColumns = inspectColumns(db: db, table: "messages")
+            let deletedCond = messageColumns.contains("deleted") ? " AND COALESCE(deleted, 0) = 0" : ""
 
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let deletedCond = messageColumns.contains("deleted") ? " AND COALESCE(deleted, 0) = 0" : ""
-
-        var present: Set<Int64> = []
-        let chunkSize = 500
-        var start = 0
-        while start < candidates.count {
-            let end = min(start + chunkSize, candidates.count)
-            let chunk = Array(candidates[start..<end])
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            let sql = "SELECT ROWID FROM messages WHERE ROWID IN (\(placeholders))\(deletedCond);"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                for (idx, id) in chunk.enumerated() {
-                    sqlite3_bind_int64(stmt, Int32(idx + 1), id)
+            var present: Set<Int64> = []
+            let chunkSize = 500
+            var start = 0
+            while start < candidates.count {
+                let end = min(start + chunkSize, candidates.count)
+                let chunk = Array(candidates[start..<end])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let sql = "SELECT ROWID FROM messages WHERE ROWID IN (\(placeholders))\(deletedCond);"
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    for (idx, id) in chunk.enumerated() {
+                        sqlite3_bind_int64(stmt, Int32(idx + 1), id)
+                    }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        present.insert(sqlite3_column_int64(stmt, 0))
+                    }
+                    sqlite3_finalize(stmt)
                 }
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    present.insert(sqlite3_column_int64(stmt, 0))
-                }
-                sqlite3_finalize(stmt)
+                start = end
             }
-            start = end
+            return present
         }
-        return present
     }
 
-    /// Pages through all non-deleted, non-junk/trash messages across the entire mailbox history
-    /// using O(log N) primary-key cursor pagination (`m.ROWID < beforeRowID ORDER BY m.ROWID DESC`)
-    /// so deep pages remain sub-millisecond even with 50,000+ historical emails.
+    /// Pages through all non-deleted, non-junk/trash messages using O(log N) primary-key cursor pagination.
     public func fetchIndexableMessages(beforeRowID: Int64?, limit: Int = 200) throws -> [MailMessageSummary] {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        try withReadOnlyDB { db in
+            let schema = messageSchema(db: db)
+            var conditions: [String] = []
+            if schema.hasDeleted {
+                conditions.append("COALESCE(m.deleted, 0) = 0")
+            }
+            Self.appendNonTrashConditions(to: &conditions)
+            if beforeRowID != nil {
+                conditions.append("m.ROWID < ?")
+            }
 
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let hasDeleted = messageColumns.contains("deleted")
-        let hasMessageIDHeader = messageColumns.contains("message_id")
-        let hasDateReceived = messageColumns.contains("date_received")
-        let dateCol = hasDateReceived ? "m.date_received" : "m.date_sent"
-        let msgIDExpr = hasMessageIDHeader ? "CAST(m.message_id AS TEXT)" : "NULL"
+            let sql = """
+            \(Self.messageSelectFrom(schema: schema))
+            WHERE \(conditions.joined(separator: " AND "))
+            ORDER BY m.ROWID DESC
+            LIMIT ?;
+            """
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
 
-        var conditions: [String] = []
-        if hasDeleted {
-            conditions.append("COALESCE(m.deleted, 0) = 0")
+            var bindIdx: Int32 = 1
+            if let beforeRowID {
+                sqlite3_bind_int64(stmt, bindIdx, beforeRowID)
+                bindIdx += 1
+            }
+            sqlite3_bind_int(stmt, bindIdx, Int32(max(1, limit)))
+
+            var items: [MailMessageSummary] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                items.append(hydrateMessageSummary(from: stmt))
+            }
+            return items
         }
-        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/junk%'")
-        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/spam%'")
-        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/trash%'")
-        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted%20messages%'")
-        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted messages%'")
-        if beforeRowID != nil {
-            conditions.append("m.ROWID < ?")
-        }
-
-        let sql = """
-        SELECT m.ROWID,
-               \(msgIDExpr),
-               COALESCE(s.subject, '(无主题)'),
-               COALESCE(a.address, ''),
-               COALESCE(a.comment, ''),
-               COALESCE(\(dateCol), 0),
-               COALESCE(m.read, 0),
-               COALESCE(m.flagged, 0),
-               COALESCE(m.mailbox, 0),
-               COALESCE(mb.url, '')
-        FROM messages m
-        LEFT JOIN subjects s ON m.subject = s.ROWID
-        LEFT JOIN addresses a ON m.sender = a.ROWID
-        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-        WHERE \(conditions.joined(separator: " AND "))
-        ORDER BY m.ROWID DESC
-        LIMIT ?;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        var bindIdx: Int32 = 1
-        if let beforeRowID {
-            sqlite3_bind_int64(stmt, bindIdx, beforeRowID)
-            bindIdx += 1
-        }
-        sqlite3_bind_int(stmt, bindIdx, Int32(max(1, limit)))
-
-        var items: [MailMessageSummary] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = sqlite3_column_int64(stmt, 0)
-            let msgIDHeader = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : columnText(stmt, 1)
-            let subject = columnText(stmt, 2)
-            let senderAddress = columnText(stmt, 3)
-            let senderName = columnText(stmt, 4)
-            let timestamp = sqlite3_column_double(stmt, 5)
-            let isRead = sqlite3_column_int64(stmt, 6) != 0
-            let isFlagged = sqlite3_column_int64(stmt, 7) != 0
-            let mbID = sqlite3_column_int64(stmt, 8)
-            let mbURL = columnText(stmt, 9)
-
-            items.append(
-                MailMessageSummary(
-                    id: id,
-                    messageIDHeader: msgIDHeader,
-                    subject: subject,
-                    senderAddress: senderAddress,
-                    senderName: senderName,
-                    dateReceived: Date(timeIntervalSince1970: timestamp),
-                    isRead: isRead,
-                    isFlagged: isFlagged,
-                    mailboxID: mbID,
-                    mailboxName: Self.humanizeMailboxURL(mbURL),
-                    accountID: Self.extractAccountID(from: mbURL)
-                )
-            )
-        }
-        return items
     }
 
     public func fetchIndexableMessages(limit: Int = 200, offset: Int = 0) throws -> [MailMessageSummary] {
@@ -725,172 +622,101 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
 
     /// Returns the maximum `ROWID` across all inbox messages (including Gmail `labels`-linked inbox messages).
     public func fetchMaxInboxRowID() throws -> Int64 {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        try withReadOnlyDB { db in
+            let messageColumns = inspectColumns(db: db, table: "messages")
+            let labelTable = inspectLabelTable(db: db)
+            let deletedCond = messageColumns.contains("deleted") ? "COALESCE(m.deleted, 0) = 0 AND " : ""
+            let inboxCond = Self.inboxClause(labelTable: labelTable)
 
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let labelTable = inspectLabelTable(db: db)
-        let deletedCond = messageColumns.contains("deleted") ? "COALESCE(m.deleted, 0) = 0 AND " : ""
-        let directInbox = Self.inboxURLCondition(alias: "mb")
-        let inboxCond: String
-        if let labelTable {
-            let labeledInbox = Self.inboxURLCondition(alias: "lmb")
-            inboxCond = "(\(directInbox) OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l JOIN mailboxes lmb ON lmb.ROWID = l.\(labelTable.mailboxColumn) WHERE l.\(labelTable.messageColumn) = m.ROWID AND \(labeledInbox)))"
-        } else {
-            inboxCond = directInbox
+            let sql = """
+            SELECT COALESCE(MAX(m.ROWID), 0)
+            FROM messages m
+            LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
+            WHERE \(deletedCond)\(inboxCond);
+            """
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
         }
-
-        let sql = """
-        SELECT COALESCE(MAX(m.ROWID), 0)
-        FROM messages m
-        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-        WHERE \(deletedCond)\(inboxCond);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
     }
 
     /// Queries newly arrived unread inbox messages strictly with `m.ROWID > afterRowID` (ordered ascending by ROWID).
     public func fetchUnreadInboxMessages(afterRowID: Int64, limit: Int = 100) throws -> [MailMessageSummary] {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        try withReadOnlyDB { db in
+            let schema = messageSchema(db: db)
+            let labelTable = inspectLabelTable(db: db)
 
-        let messageColumns = inspectColumns(db: db, table: "messages")
-        let labelTable = inspectLabelTable(db: db)
-        let hasDeleted = messageColumns.contains("deleted")
-        let hasMessageIDHeader = messageColumns.contains("message_id")
-        let hasDateReceived = messageColumns.contains("date_received")
-        let dateCol = hasDateReceived ? "m.date_received" : "m.date_sent"
-        let msgIDExpr = hasMessageIDHeader ? "CAST(m.message_id AS TEXT)" : "NULL"
+            var conditions = [
+                "m.ROWID > ?",
+                "COALESCE(m.read, 0) = 0"
+            ]
+            if schema.hasDeleted {
+                conditions.append("COALESCE(m.deleted, 0) = 0")
+            }
+            conditions.append(Self.inboxClause(labelTable: labelTable))
 
-        var conditions = [
-            "m.ROWID > ?",
-            "COALESCE(m.read, 0) = 0"
-        ]
-        if hasDeleted {
-            conditions.append("COALESCE(m.deleted, 0) = 0")
+            let sql = """
+            \(Self.messageSelectFrom(schema: schema))
+            WHERE \(conditions.joined(separator: " AND "))
+            ORDER BY m.ROWID ASC
+            LIMIT ?;
+            """
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, afterRowID)
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+
+            var items: [MailMessageSummary] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                items.append(hydrateMessageSummary(from: stmt))
+            }
+            return items
         }
-        let directInbox = Self.inboxURLCondition(alias: "mb")
-        if let labelTable {
-            let labeledInbox = Self.inboxURLCondition(alias: "lmb")
-            conditions.append("(\(directInbox) OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l JOIN mailboxes lmb ON lmb.ROWID = l.\(labelTable.mailboxColumn) WHERE l.\(labelTable.messageColumn) = m.ROWID AND \(labeledInbox)))")
-        } else {
-            conditions.append(directInbox)
-        }
-
-        let sql = """
-        SELECT m.ROWID,
-               \(msgIDExpr),
-               COALESCE(s.subject, '(无主题)'),
-               COALESCE(a.address, ''),
-               COALESCE(a.comment, ''),
-               COALESCE(\(dateCol), 0),
-               COALESCE(m.read, 0),
-               COALESCE(m.flagged, 0),
-               COALESCE(m.mailbox, 0),
-               COALESCE(mb.url, '')
-        FROM messages m
-        LEFT JOIN subjects s ON m.subject = s.ROWID
-        LEFT JOIN addresses a ON m.sender = a.ROWID
-        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-        WHERE \(conditions.joined(separator: " AND "))
-        ORDER BY m.ROWID ASC
-        LIMIT ?;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, afterRowID)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-
-        var items: [MailMessageSummary] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = sqlite3_column_int64(stmt, 0)
-            let msgIDHeader = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : columnText(stmt, 1)
-            let subject = columnText(stmt, 2)
-            let senderAddress = columnText(stmt, 3)
-            let senderName = columnText(stmt, 4)
-            let timestamp = sqlite3_column_double(stmt, 5)
-            let isRead = sqlite3_column_int64(stmt, 6) != 0
-            let isFlagged = sqlite3_column_int64(stmt, 7) != 0
-            let mbID = sqlite3_column_int64(stmt, 8)
-            let mbURL = columnText(stmt, 9)
-
-            items.append(
-                MailMessageSummary(
-                    id: id,
-                    messageIDHeader: msgIDHeader,
-                    subject: subject,
-                    senderAddress: senderAddress,
-                    senderName: senderName,
-                    dateReceived: Date(timeIntervalSince1970: timestamp),
-                    isRead: isRead,
-                    isFlagged: isFlagged,
-                    mailboxID: mbID,
-                    mailboxName: Self.humanizeMailboxURL(mbURL),
-                    accountID: Self.extractAccountID(from: mbURL)
-                )
-            )
-        }
-        return items
     }
 
     /// Reads To and CC recipients for a single message from Apple Mail's `recipients` + `addresses` tables.
     public func fetchRecipients(for messageID: Int64) throws -> [MailRecipientInfo] {
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        try withReadOnlyDB { db in
+            let recipientCols = inspectColumns(db: db, table: "recipients")
+            guard !recipientCols.isEmpty else { return [] }
 
-        let recipientCols = inspectColumns(db: db, table: "recipients")
-        guard !recipientCols.isEmpty else { return [] }
+            let msgCol = recipientCols.contains("message") ? "message" : (recipientCols.contains("message_id") ? "message_id" : nil)
+            let addrCol = recipientCols.contains("address") ? "address" : (recipientCols.contains("address_id") ? "address_id" : nil)
+            guard let msgCol, let addrCol else { return [] }
 
-        let msgCol = recipientCols.contains("message") ? "message" : (recipientCols.contains("message_id") ? "message_id" : nil)
-        let addrCol = recipientCols.contains("address") ? "address" : (recipientCols.contains("address_id") ? "address_id" : nil)
-        guard let msgCol, let addrCol else { return [] }
+            let typeExpr = recipientCols.contains("type") ? "COALESCE(r.type, 0)" : "0"
+            let orderClause = recipientCols.contains("position")
+                ? "ORDER BY \(typeExpr) ASC, COALESCE(r.position, 0) ASC, r.ROWID ASC"
+                : "ORDER BY \(typeExpr) ASC, r.ROWID ASC"
 
-        let hasType = recipientCols.contains("type")
-        let hasPosition = recipientCols.contains("position")
-        let typeExpr = hasType ? "COALESCE(r.type, 0)" : "0"
-        let orderClause = hasPosition
-            ? "ORDER BY \(typeExpr) ASC, COALESCE(r.position, 0) ASC, r.ROWID ASC"
-            : "ORDER BY \(typeExpr) ASC, r.ROWID ASC"
+            let sql = """
+            SELECT COALESCE(a.address, ''), COALESCE(a.comment, ''), \(typeExpr)
+            FROM recipients r
+            JOIN addresses a ON r.\(addrCol) = a.ROWID
+            WHERE r.\(msgCol) = ?
+            \(orderClause);
+            """
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, messageID)
 
-        let sql = """
-        SELECT COALESCE(a.address, ''), COALESCE(a.comment, ''), \(typeExpr)
-        FROM recipients r
-        JOIN addresses a ON r.\(addrCol) = a.ROWID
-        WHERE r.\(msgCol) = ?
-        \(orderClause);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, messageID)
-
-        var seen: Set<String> = []
-        var results: [MailRecipientInfo] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let address = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !address.isEmpty else { continue }
-            let name = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawType = sqlite3_column_int(stmt, 2)
-            // Apple Mail convention: 0 = To, 1 = CC, 2 = BCC
-            if rawType == 2 { continue }
-            let isCC = (rawType == 1)
-            let dedupKey = "\(isCC ? "cc" : "to"):\(address.lowercased())"
-            if seen.insert(dedupKey).inserted {
-                results.append(MailRecipientInfo(address: address, name: name, isCC: isCC))
+            var seen: Set<String> = []
+            var results: [MailRecipientInfo] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let address = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !address.isEmpty else { continue }
+                let name = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawType = sqlite3_column_int(stmt, 2)
+                // Apple Mail convention: 0 = To, 1 = CC, 2 = BCC
+                if rawType == 2 { continue }
+                let isCC = (rawType == 1)
+                let dedupKey = "\(isCC ? "cc" : "to"):\(address.lowercased())"
+                if seen.insert(dedupKey).inserted {
+                    results.append(MailRecipientInfo(address: address, name: name, isCC: isCC))
+                }
             }
+            return results
         }
-        return results
     }
 
     /// Searches local known contacts in Apple Mail's `addresses` table for fast, private compose autocomplete.
@@ -898,59 +724,96 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return [] }
 
-        let db = try openReadOnly()
-        defer { sqlite3_close(db) }
+        return try withReadOnlyDB { db in
+            let addressCols = inspectColumns(db: db, table: "addresses")
+            guard addressCols.contains("address") else { return [] }
+            let commentExpr = addressCols.contains("comment") ? "COALESCE(a.comment, '')" : "''"
 
-        let addressCols = inspectColumns(db: db, table: "addresses")
-        guard addressCols.contains("address") else { return [] }
-        let commentExpr = addressCols.contains("comment") ? "COALESCE(a.comment, '')" : "''"
+            let sql = """
+            SELECT a.address,
+                   MAX(\(commentExpr)) AS display_name,
+                   COUNT(*) AS freq,
+                   MAX(a.ROWID) AS latest_id
+            FROM addresses a
+            WHERE a.address LIKE '%@%'
+              AND (LOWER(a.address) LIKE ? OR LOWER(\(commentExpr)) LIKE ?)
+            GROUP BY LOWER(a.address)
+            ORDER BY
+                CASE
+                    WHEN LOWER(a.address) LIKE ? THEN 0
+                    WHEN LOWER(MAX(\(commentExpr))) LIKE ? THEN 1
+                    ELSE 2
+                END ASC,
+                freq DESC,
+                latest_id DESC
+            LIMIT ?;
+            """
+            let stmt = try prepareStatement(sql, on: db)
+            defer { sqlite3_finalize(stmt) }
 
-        let sql = """
-        SELECT a.address,
-               MAX(\(commentExpr)) AS display_name,
-               COUNT(*) AS freq,
-               MAX(a.ROWID) AS latest_id
-        FROM addresses a
-        WHERE a.address LIKE '%@%'
-          AND (LOWER(a.address) LIKE ? OR LOWER(\(commentExpr)) LIKE ?)
-        GROUP BY LOWER(a.address)
-        ORDER BY
-            CASE
-                WHEN LOWER(a.address) LIKE ? THEN 0
-                WHEN LOWER(MAX(\(commentExpr))) LIKE ? THEN 1
-                ELSE 2
-            END ASC,
-            freq DESC,
-            latest_id DESC
-        LIMIT ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            let containsPattern = "%\(trimmed)%"
+            let prefixPattern = "\(trimmed)%"
+            sqlite3_bind_text(stmt, 1, containsPattern, -1, transient)
+            sqlite3_bind_text(stmt, 2, containsPattern, -1, transient)
+            sqlite3_bind_text(stmt, 3, prefixPattern, -1, transient)
+            sqlite3_bind_text(stmt, 4, prefixPattern, -1, transient)
+            sqlite3_bind_int(stmt, 5, Int32(max(1, min(limit, 25))))
+
+            var results: [MailContactSuggestion] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let address = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !address.isEmpty, address.contains("@") else { continue }
+                let name = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let freq = Int(sqlite3_column_int(stmt, 2))
+                results.append(MailContactSuggestion(address: address, name: name, frequency: max(1, freq)))
+            }
+            return results
         }
-        defer { sqlite3_finalize(stmt) }
-
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        let containsPattern = "%\(trimmed)%"
-        let prefixPattern = "\(trimmed)%"
-        sqlite3_bind_text(stmt, 1, containsPattern, -1, transient)
-        sqlite3_bind_text(stmt, 2, containsPattern, -1, transient)
-        sqlite3_bind_text(stmt, 3, prefixPattern, -1, transient)
-        sqlite3_bind_text(stmt, 4, prefixPattern, -1, transient)
-        sqlite3_bind_int(stmt, 5, Int32(max(1, min(limit, 25))))
-
-        var results: [MailContactSuggestion] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let address = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !address.isEmpty, address.contains("@") else { continue }
-            let name = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            let freq = Int(sqlite3_column_int(stmt, 2))
-            results.append(MailContactSuggestion(address: address, name: name, frequency: max(1, freq)))
-        }
-        return results
     }
 
-    // MARK: - SQLite Helpers
+    // MARK: - Pooled Read-Only Connection & Schema Helpers
+
+    /// Reuses a single lock-guarded read-only SQLite connection so SQLite's page cache and WAL index
+    /// stay warm across refreshes, automatically reopening if Mail.app replaces the underlying inode.
+    private func withReadOnlyDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        dbLock.lock()
+        defer { dbLock.unlock() }
+
+        let currentInode = Self.fileInode(atPath: databaseURL.path)
+        if let existing = pooledDB, pooledInode != currentInode {
+            sqlite3_close(existing)
+            pooledDB = nil
+            pooledInode = nil
+            resetSchemaCaches()
+        }
+
+        let db: OpaquePointer
+        if let existing = pooledDB {
+            db = existing
+        } else {
+            let opened = try openReadOnly()
+            pooledDB = opened
+            pooledInode = currentInode
+            db = opened
+        }
+
+        do {
+            return try body(db)
+        } catch {
+            // Reopen once on transient SQLite schema/file-swap errors after Mail.app rebuilds.
+            if let existing = pooledDB {
+                sqlite3_close(existing)
+                pooledDB = nil
+                pooledInode = nil
+            }
+            resetSchemaCaches()
+            let reopened = try openReadOnly()
+            pooledDB = reopened
+            pooledInode = Self.fileInode(atPath: databaseURL.path)
+            return try body(reopened)
+        }
+    }
 
     private func openReadOnly() throws -> OpaquePointer {
         var db: OpaquePointer?
@@ -971,15 +834,138 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         return handle
     }
 
-    private func inspectColumns(db: OpaquePointer, table: String) -> Set<String> {
-        if table == "messages" {
-            schemaLock.lock()
-            if let cached = cachedMessageColumns {
-                schemaLock.unlock()
-                return cached
-            }
-            schemaLock.unlock()
+    private func prepareStatement(_ sql: String, on db: OpaquePointer) throws -> OpaquePointer {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
         }
+        return stmt
+    }
+
+    private func resetSchemaCaches() {
+        schemaLock.lock()
+        cachedTableColumns.removeAll()
+        cachedLabelTableResolved = false
+        cachedLabelTable = nil
+        cachedAttachmentTableResolved = false
+        cachedAttachmentMessageCol = nil
+        schemaLock.unlock()
+    }
+
+    private static func fileInode(atPath path: String) -> UInt64? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return UInt64(info.st_ino)
+    }
+
+    private func messageSchema(db: OpaquePointer) -> MessageQuerySchema {
+        let cols = inspectColumns(db: db, table: "messages")
+        return MessageQuerySchema(
+            hasDeleted: cols.contains("deleted"),
+            dateCol: cols.contains("date_received") ? "m.date_received" : "m.date_sent",
+            msgIDExpr: cols.contains("message_id") ? "CAST(m.message_id AS TEXT)" : "NULL"
+        )
+    }
+
+    private static func messageSelectFrom(schema: MessageQuerySchema) -> String {
+        """
+        SELECT m.ROWID,
+               \(schema.msgIDExpr),
+               COALESCE(s.subject, '(无主题)'),
+               COALESCE(a.address, ''),
+               COALESCE(a.comment, ''),
+               COALESCE(\(schema.dateCol), 0),
+               COALESCE(m.read, 0),
+               COALESCE(m.flagged, 0),
+               COALESCE(m.mailbox, 0),
+               COALESCE(mb.url, '')
+        FROM messages m
+        LEFT JOIN subjects s ON m.subject = s.ROWID
+        LEFT JOIN addresses a ON m.sender = a.ROWID
+        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
+        """
+    }
+
+    private static func inboxClause(labelTable: LabelTableInfo?) -> String {
+        let directInbox = inboxURLCondition(alias: "mb")
+        guard let labelTable else { return directInbox }
+        let labeledInbox = inboxURLCondition(alias: "lmb")
+        return "(\(directInbox) OR EXISTS (SELECT 1 FROM \(labelTable.tableName) l JOIN mailboxes lmb ON lmb.ROWID = l.\(labelTable.mailboxColumn) WHERE l.\(labelTable.messageColumn) = m.ROWID AND \(labeledInbox)))"
+    }
+
+    private static func appendNonTrashConditions(to conditions: inout [String]) {
+        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/junk%'")
+        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/spam%'")
+        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%/trash%'")
+        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted%20messages%'")
+        conditions.append("LOWER(COALESCE(mb.url, '')) NOT LIKE '%deleted messages%'")
+    }
+
+    private static func sortMessagesDescending(_ items: inout [MailMessageSummary]) {
+        items.sort {
+            if $0.dateReceived != $1.dateReceived {
+                return $0.dateReceived > $1.dateReceived
+            }
+            return $0.id > $1.id
+        }
+    }
+
+    private func hydrateMessageSummary(from stmt: OpaquePointer?) -> MailMessageSummary {
+        let id = sqlite3_column_int64(stmt, 0)
+        let msgIDHeader = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : columnText(stmt, 1)
+        let subject = columnText(stmt, 2)
+        let senderAddress = columnText(stmt, 3)
+        let senderName = columnText(stmt, 4)
+        let timestamp = sqlite3_column_double(stmt, 5)
+        let isRead = sqlite3_column_int64(stmt, 6) != 0
+        let isFlagged = sqlite3_column_int64(stmt, 7) != 0
+        let mbID = sqlite3_column_int64(stmt, 8)
+        let mbURL = columnText(stmt, 9)
+        let meta = cachedMailboxMeta(for: mbURL)
+
+        return MailMessageSummary(
+            id: id,
+            messageIDHeader: msgIDHeader,
+            subject: subject,
+            senderAddress: senderAddress,
+            senderName: senderName,
+            dateReceived: Date(timeIntervalSince1970: timestamp),
+            isRead: isRead,
+            isFlagged: isFlagged,
+            mailboxID: mbID,
+            mailboxName: meta.displayName,
+            accountID: meta.accountID
+        )
+    }
+
+    private func cachedMailboxMeta(for urlString: String) -> (displayName: String, accountID: String) {
+        schemaLock.lock()
+        if let hit = mailboxMetaCache[urlString] {
+            schemaLock.unlock()
+            return hit
+        }
+        schemaLock.unlock()
+
+        let computed = (
+            displayName: Self.humanizeMailboxURL(urlString),
+            accountID: Self.extractAccountID(from: urlString)
+        )
+        schemaLock.lock()
+        if mailboxMetaCache.count >= 512 {
+            mailboxMetaCache.removeAll(keepingCapacity: true)
+        }
+        mailboxMetaCache[urlString] = computed
+        schemaLock.unlock()
+        return computed
+    }
+
+    private func inspectColumns(db: OpaquePointer, table: String) -> Set<String> {
+        schemaLock.lock()
+        if let cached = cachedTableColumns[table] {
+            schemaLock.unlock()
+            return cached
+        }
+        schemaLock.unlock()
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else {
@@ -991,11 +977,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         while sqlite3_step(stmt) == SQLITE_ROW {
             cols.insert(columnText(stmt, 1).lowercased())
         }
-        if table == "messages", !cols.isEmpty {
-            schemaLock.lock()
-            cachedMessageColumns = cols
-            schemaLock.unlock()
-        }
+        schemaLock.lock()
+        cachedTableColumns[table] = cols
+        schemaLock.unlock()
         return cols
     }
 
@@ -1037,14 +1021,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         schemaLock.unlock()
 
         let cols = inspectColumns(db: db, table: "attachments")
-        let found: String?
-        if cols.contains("message") {
-            found = "message"
-        } else if cols.contains("message_id") {
-            found = "message_id"
-        } else {
-            found = nil
-        }
+        let found = cols.contains("message") ? "message" : (cols.contains("message_id") ? "message_id" : nil)
 
         schemaLock.lock()
         cachedAttachmentMessageCol = found
@@ -1099,22 +1076,14 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         guard let lastComponent = decoded.split(separator: "/").last else { return decoded }
         let name = String(lastComponent)
         switch name.uppercased() {
-        case "INBOX":
-            return "收件箱"
-        case "SENT MESSAGES", "SENT", "SENT MAIL":
-            return "已发送"
-        case "DRAFTS":
-            return "草稿"
-        case "DELETED MESSAGES", "TRASH":
-            return "废纸篓"
-        case "JUNK", "SPAM":
-            return "垃圾邮件"
-        case "ARCHIVE":
-            return "归档"
-        case "ALL MAIL":
-            return "所有邮件"
-        default:
-            return name
+        case "INBOX": return "收件箱"
+        case "SENT MESSAGES", "SENT", "SENT MAIL": return "已发送"
+        case "DRAFTS": return "草稿"
+        case "DELETED MESSAGES", "TRASH": return "废纸篓"
+        case "JUNK", "SPAM": return "垃圾邮件"
+        case "ARCHIVE": return "归档"
+        case "ALL MAIL": return "所有邮件"
+        default: return name
         }
     }
 }

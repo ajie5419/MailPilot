@@ -15,12 +15,19 @@ enum ChatGPTProtocol {
     static let scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
     static let permission = "chatgpt.tokens.use.direct"
 
+    static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
     static func random() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw ChatGPTError.message("无法生成安全登录参数，请重试。")
         }
-        return OAuthSubscriptionManager.base64URLEncode(Data(bytes))
+        return base64URLEncode(Data(bytes))
     }
 
     static func form(_ values: [String: String]) -> Data {

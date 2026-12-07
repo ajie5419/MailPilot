@@ -74,10 +74,76 @@ struct CachedAccountMeta {
     let title: String
     let shortName: String
     let email: String?
-    let customIconPath: String?
-    let presetLogoID: String?
-    let sfSymbolName: String?
     let color: Color
+}
+
+enum DefaultsStore {
+    static func bool(_ key: String, default fallback: Bool = false) -> Bool {
+        UserDefaults.standard.object(forKey: key) != nil
+            ? UserDefaults.standard.bool(forKey: key)
+            : fallback
+    }
+
+    static func codable<T: Decodable>(_ type: T.Type, forKey key: String, default fallback: T) -> T {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(type, from: data) else { return fallback }
+        return decoded
+    }
+
+    static func setCodable<T: Encodable>(_ value: T, forKey key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+struct BoundedLRUCache<Key: Hashable, Value> {
+    let capacity: Int
+    private(set) var values: [Key: Value] = [:]
+    private(set) var order: [Key] = []
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    subscript(_ key: Key) -> Value? { values[key] }
+
+    mutating func get(_ key: Key) -> Value? {
+        guard let value = values[key] else { return nil }
+        if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
+        order.append(key)
+        return value
+    }
+
+    mutating func set(_ value: Value, forKey key: Key, promoteExisting: Bool = true) {
+        if let idx = order.firstIndex(of: key) {
+            if promoteExisting {
+                order.remove(at: idx)
+                order.append(key)
+            }
+        } else {
+            order.append(key)
+        }
+        values[key] = value
+        while order.count > capacity {
+            let evicted = order.removeFirst()
+            values.removeValue(forKey: evicted)
+        }
+    }
+
+    mutating func remove(_ key: Key) {
+        if values.removeValue(forKey: key) != nil {
+            order.removeAll { $0 == key }
+        }
+    }
+
+    mutating func removeAll() {
+        values.removeAll()
+        order.removeAll()
+    }
+
+    mutating func replace(values: [Key: Value], order: [Key]) {
+        self.values = values
+        self.order = order.filter { values[$0] != nil }
+    }
 }
 
 @MainActor
@@ -307,8 +373,6 @@ final class AppViewModel: ObservableObject {
         }
     }
     @Published var selectedSettingsAccountID: String = ""
-    @Published var showIconPickerSheet = false
-    @Published var iconPickerState = AccountIconPickerState()
 
     @Published var notificationsEnabled: Bool {
         didSet {
@@ -380,9 +444,7 @@ final class AppViewModel: ObservableObject {
     private var activeCopyMessageID: Int64?
     private var recentCodeExpiryTask: Task<Void, Never>?
     /// Maps message ROWID -> extracted OTP code (`nil` means parsed full `.emlx` and confirmed no code).
-    var cachedVerificationCodes: [Int64: String?] = [:]
-    var cachedVerificationOrder: [Int64] = []
-    private static let maxCachedVerificationEntries = 128
+    var cachedVerificationCodes = BoundedLRUCache<Int64, String?>(capacity: 128)
     private var pendingJumpMessageID: Int64?
     var pinnedJumpMessageID: Int64?
     var suppressAutoSelectFirstMessage = false
@@ -399,13 +461,13 @@ final class AppViewModel: ObservableObject {
     private var appLifecycleObservers: [NSObjectProtocol] = []
     private var isRefreshingMailboxes = false
     private var needsFollowUpRefresh = false
+    private var pendingForceRefresh = false
+    private var lastKnownChangeSignature: EnvelopeIndexReader.ChangeSignature?
     private var cachedMessageTags: [Int64: [MailSmartTag]] = [:]
-    private var recentBodyCache: [Int64: CachedRenderedBody] = [:]
-    private var recentBodyOrder: [Int64] = []
+    private var recentBodyCache = BoundedLRUCache<Int64, CachedRenderedBody>(capacity: 8)
     /// Keeps messages auto-marked as read during the current `.unread` session visible so reading never jumps away.
     var sessionKeptUnreadMessages: [Int64: MailMessageSummary] = [:]
 
-    private static let maxRecentBodyCacheEntries = 8
     private static let maxCacheableBodyBytes = 2 * 1024 * 1024
     private static let notificationsEnabledKey = "MailPilot.NotificationsEnabled.v1"
     private static let notchOTPEnabledKey = "MailPilot.NotchOTPEnabled.v1"
@@ -417,45 +479,15 @@ final class AppViewModel: ObservableObject {
     private static let defaultSendAccountKey = "MailPilot.DefaultSendAccountID.v1"
 
     init() {
-        if UserDefaults.standard.object(forKey: Self.blockRemoteImagesKey) != nil {
-            self.blockRemoteImages = UserDefaults.standard.bool(forKey: Self.blockRemoteImagesKey)
-        } else {
-            self.blockRemoteImages = true
-        }
-        if UserDefaults.standard.object(forKey: Self.notificationsEnabledKey) != nil {
-            self.notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsEnabledKey)
-        } else {
-            self.notificationsEnabled = true
-        }
-        if UserDefaults.standard.object(forKey: Self.notchOTPEnabledKey) != nil {
-            self.notchOTPEnabled = UserDefaults.standard.bool(forKey: Self.notchOTPEnabledKey)
-        } else {
-            self.notchOTPEnabled = true
-        }
-        if UserDefaults.standard.object(forKey: Self.showMenuBarExtraKey) != nil {
-            self.showMenuBarExtra = UserDefaults.standard.bool(forKey: Self.showMenuBarExtraKey)
-        } else {
-            self.showMenuBarExtra = true
-        }
+        self.blockRemoteImages = DefaultsStore.bool(Self.blockRemoteImagesKey, default: true)
+        self.notificationsEnabled = DefaultsStore.bool(Self.notificationsEnabledKey, default: true)
+        self.notchOTPEnabled = DefaultsStore.bool(Self.notchOTPEnabledKey, default: true)
+        self.showMenuBarExtra = DefaultsStore.bool(Self.showMenuBarExtraKey, default: true)
         self.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
-        if let customData = UserDefaults.standard.data(forKey: Self.accountCustomizationsKey),
-           let decodedCustom = try? JSONDecoder().decode([String: AccountCustomization].self, from: customData) {
-            self.accountCustomizations = decodedCustom
-        } else {
-            self.accountCustomizations = [:]
-        }
+        self.accountCustomizations = DefaultsStore.codable([String: AccountCustomization].self, forKey: Self.accountCustomizationsKey, default: [:])
         self.defaultSendAccountID = UserDefaults.standard.string(forKey: Self.defaultSendAccountKey) ?? ""
-        if let savedCollapsed = UserDefaults.standard.stringArray(forKey: Self.collapsedSectionsStorageKey) {
-            self.collapsedSidebarSections = Set(savedCollapsed)
-        } else {
-            self.collapsedSidebarSections = []
-        }
-        if let tagData = UserDefaults.standard.data(forKey: Self.tagSettingsStorageKey),
-           let decodedTags = try? JSONDecoder().decode(MailTagSettings.self, from: tagData) {
-            self.tagSettings = decodedTags
-        } else {
-            self.tagSettings = MailTagSettings()
-        }
+        self.collapsedSidebarSections = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedSectionsStorageKey) ?? [])
+        self.tagSettings = DefaultsStore.codable(MailTagSettings.self, forKey: Self.tagSettingsStorageKey, default: MailTagSettings())
 
         wireCoordinators()
 
@@ -793,19 +825,7 @@ final class AppViewModel: ObservableObject {
                 for msg in localUnreadExtras {
                     guard !self.pendingRemovedIDs.contains(msg.id) else { continue }
                     if let override = self.pendingReadOverrides[msg.id], override.isRead { continue }
-                    byID[msg.id] = MailMessageSummary(
-                        id: msg.id,
-                        messageIDHeader: msg.messageIDHeader,
-                        subject: msg.subject,
-                        senderAddress: msg.senderAddress,
-                        senderName: msg.senderName,
-                        dateReceived: msg.dateReceived,
-                        isRead: false,
-                        isFlagged: msg.isFlagged,
-                        mailboxID: msg.mailboxID,
-                        mailboxName: msg.mailboxName,
-                        accountID: msg.accountID
-                    )
+                    byID[msg.id] = msg.with(isRead: false)
                 }
 
                 let merged = byID.values.sorted {
@@ -830,19 +850,7 @@ final class AppViewModel: ObservableObject {
                     guard !self.pendingRemovedIDs.contains(msg.id) else { continue }
                     if codeCandidatesByID[msg.id] != nil { continue }
                     if let override = self.pendingReadOverrides[msg.id], override.isRead != msg.isRead {
-                        codeCandidatesByID[msg.id] = MailMessageSummary(
-                            id: msg.id,
-                            messageIDHeader: msg.messageIDHeader,
-                            subject: msg.subject,
-                            senderAddress: msg.senderAddress,
-                            senderName: msg.senderName,
-                            dateReceived: msg.dateReceived,
-                            isRead: override.isRead,
-                            isFlagged: msg.isFlagged,
-                            mailboxID: msg.mailboxID,
-                            mailboxName: msg.mailboxName,
-                            accountID: msg.accountID
-                        )
+                        codeCandidatesByID[msg.id] = msg.with(isRead: override.isRead)
                     } else {
                         codeCandidatesByID[msg.id] = msg
                     }
@@ -878,24 +886,14 @@ final class AppViewModel: ObservableObject {
 
     func clearVerificationCodeCache() {
         cachedVerificationCodes.removeAll()
-        cachedVerificationOrder.removeAll()
     }
 
     func evictVerificationCodeCache(for rowID: Int64) {
-        if cachedVerificationCodes.removeValue(forKey: rowID) != nil {
-            cachedVerificationOrder.removeAll { $0 == rowID }
-        }
+        cachedVerificationCodes.remove(rowID)
     }
 
     func cacheVerificationCode(_ code: String?, for rowID: Int64) {
-        if cachedVerificationCodes[rowID] == nil {
-            cachedVerificationOrder.append(rowID)
-            if cachedVerificationOrder.count > Self.maxCachedVerificationEntries {
-                let evicted = cachedVerificationOrder.removeFirst()
-                cachedVerificationCodes.removeValue(forKey: evicted)
-            }
-        }
-        cachedVerificationCodes[rowID] = code
+        cachedVerificationCodes.set(code, forKey: rowID, promoteExisting: false)
     }
 
     func recordIncomingVerificationCode(_ code: String, for message: MailMessageSummary) {
@@ -1115,11 +1113,10 @@ final class AppViewModel: ObservableObject {
             parsedResults.reserveCapacity(limitedToParse.count)
             for msg in limitedToParse {
                 if Task.isCancelled { return }
-                let body = await parser.loadBody(for: msg.id)
+                let quick = await parser.loadVerificationCodeQuick(for: msg.id)
                 if Task.isCancelled { return }
-                if body.loadStatus == .ready {
-                    let isPartial = body.sourcePath?.hasSuffix(".partial.emlx") ?? false
-                    parsedResults.append((msg.id, body.verificationCode, isPartial))
+                if quick.loadStatus == .ready {
+                    parsedResults.append((msg.id, quick.code, quick.isPartial))
                 }
             }
             guard !Task.isCancelled, let self,
@@ -1296,6 +1293,7 @@ final class AppViewModel: ObservableObject {
             self.reader = discovered
             self.emlxParser = EmlxParser(mailRootURL: discovered.mailVersionURL)
             self.clearVerificationCodeCache()
+            self.lastKnownChangeSignature = nil
             self.accessError = nil
 
             let mailDataDir = discovered.databaseURL.deletingLastPathComponent()
@@ -1330,7 +1328,7 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func refreshNow() {
+    func refreshNow(skipIfUnchanged: Bool = false) {
         guard let reader else {
             connectToNativeMail()
             return
@@ -1338,26 +1336,44 @@ final class AppViewModel: ObservableObject {
         // Coalesce concurrent WAL/manual refresh bursts into at most one follow-up pass.
         if isRefreshingMailboxes {
             needsFollowUpRefresh = true
+            if !skipIfUnchanged {
+                pendingForceRefresh = true
+            }
             return
         }
         isRefreshingMailboxes = true
         needsFollowUpRefresh = false
+        let previousSignature = lastKnownChangeSignature
+        let canSkipUnchanged = skipIfUnchanged
+            && previousSignature != nil
+            && accessError == nil
+            && pendingRemovedIDs.isEmpty
+            && pendingReadOverrides.isEmpty
 
         Task { [weak self] in
             defer {
                 if let self {
                     self.isRefreshingMailboxes = false
                     if self.needsFollowUpRefresh {
+                        let force = self.pendingForceRefresh
                         self.needsFollowUpRefresh = false
-                        self.refreshNow()
+                        self.pendingForceRefresh = false
+                        self.refreshNow(skipIfUnchanged: !force)
                     }
                 }
             }
             do {
+                let currentSignature = try await Self.runCancellableDetached(priority: .userInitiated) {
+                    try reader.fetchChangeSignature()
+                }
+                guard let self else { return }
+                if canSkipUnchanged && currentSignature == previousSignature {
+                    return
+                }
                 let fetchedMailboxes = try await Self.runCancellableDetached(priority: .userInitiated) {
                     try reader.fetchMailboxes()
                 }
-                guard let self else { return }
+                self.lastKnownChangeSignature = currentSignature
                 if self.mailboxes != fetchedMailboxes {
                     self.mailboxes = fetchedMailboxes
                 } else {
@@ -1507,19 +1523,7 @@ final class AppViewModel: ObservableObject {
                 var filtered: [MailMessageSummary] = page.messages.compactMap { msg in
                     guard !self.pendingRemovedIDs.contains(msg.id) else { return nil }
                     if let overrideEntry = self.pendingReadOverrides[msg.id], overrideEntry.isRead != msg.isRead {
-                        return MailMessageSummary(
-                            id: msg.id,
-                            messageIDHeader: msg.messageIDHeader,
-                            subject: msg.subject,
-                            senderAddress: msg.senderAddress,
-                            senderName: msg.senderName,
-                            dateReceived: msg.dateReceived,
-                            isRead: overrideEntry.isRead,
-                            isFlagged: msg.isFlagged,
-                            mailboxID: msg.mailboxID,
-                            mailboxName: msg.mailboxName,
-                            accountID: msg.accountID
-                        )
+                        return msg.with(isRead: overrideEntry.isRead)
                     }
                     return msg
                 }
@@ -1531,19 +1535,7 @@ final class AppViewModel: ObservableObject {
                    !self.pendingRemovedIDs.contains(pinnedIDToInclude) {
                     let adjustedPinned: MailMessageSummary
                     if let overrideEntry = self.pendingReadOverrides[pinnedIDToInclude], overrideEntry.isRead != pinnedFetchedMessage.isRead {
-                        adjustedPinned = MailMessageSummary(
-                            id: pinnedFetchedMessage.id,
-                            messageIDHeader: pinnedFetchedMessage.messageIDHeader,
-                            subject: pinnedFetchedMessage.subject,
-                            senderAddress: pinnedFetchedMessage.senderAddress,
-                            senderName: pinnedFetchedMessage.senderName,
-                            dateReceived: pinnedFetchedMessage.dateReceived,
-                            isRead: overrideEntry.isRead,
-                            isFlagged: pinnedFetchedMessage.isFlagged,
-                            mailboxID: pinnedFetchedMessage.mailboxID,
-                            mailboxName: pinnedFetchedMessage.mailboxName,
-                            accountID: pinnedFetchedMessage.accountID
-                        )
+                        adjustedPinned = pinnedFetchedMessage.with(isRead: overrideEntry.isRead)
                     } else {
                         adjustedPinned = pinnedFetchedMessage
                     }
@@ -1802,11 +1794,8 @@ final class AppViewModel: ObservableObject {
     }
 
     private func handleLiveFileChange() {
-        // Keep EmlxParser's existing path cache warm (fast O(1) bucket lookup finds new .emlx without rescanning).
-        refreshNow()
-        Task { [weak self] in
-            await self?.checkAndNotifyIncomingMail()
-        }
+        // Skip redundant full reloads when Mail.app writes a no-op WAL heartbeat.
+        refreshNow(skipIfUnchanged: true)
     }
 
     private func scheduleSearchReload() {
@@ -1852,20 +1841,13 @@ final class AppViewModel: ObservableObject {
     }
 
     private func saveTagSettings() {
-        if let data = try? JSONEncoder().encode(tagSettings) {
-            UserDefaults.standard.set(data, forKey: Self.tagSettingsStorageKey)
-        }
+        DefaultsStore.setCodable(tagSettings, forKey: Self.tagSettingsStorageKey)
     }
 
     // MARK: - Body Loading & LRU Cache
 
     private func cachedBody(for id: Int64) -> CachedRenderedBody? {
-        guard let entry = recentBodyCache[id] else { return nil }
-        if let idx = recentBodyOrder.firstIndex(of: id) {
-            recentBodyOrder.remove(at: idx)
-        }
-        recentBodyOrder.append(id)
-        return entry
+        recentBodyCache.get(id)
     }
 
     private func storeCachedBody(_ entry: CachedRenderedBody, for id: Int64) {
@@ -1875,15 +1857,7 @@ final class AppViewModel: ObservableObject {
             + (body.rawHTML?.utf8.count ?? 0)
             + body.attachments.reduce(0) { $0 + ($1.inlineData?.count ?? 0) }
         guard approxBytes <= Self.maxCacheableBodyBytes else { return }
-        if let idx = recentBodyOrder.firstIndex(of: id) {
-            recentBodyOrder.remove(at: idx)
-        }
-        recentBodyOrder.append(id)
-        recentBodyCache[id] = entry
-        while recentBodyOrder.count > Self.maxRecentBodyCacheEntries {
-            let evicted = recentBodyOrder.removeFirst()
-            recentBodyCache.removeValue(forKey: evicted)
-        }
+        recentBodyCache.set(entry, forKey: id)
     }
 
     private func loadSelectedMessageBody() {

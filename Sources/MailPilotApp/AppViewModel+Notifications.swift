@@ -143,12 +143,12 @@ extension AppViewModel {
             return (subjectCode, false)
         }
         guard let parser = emlxParser else { return (nil, false) }
-        let body = await parser.loadBody(for: message.id)
-        if let bodyCode = body.verificationCode, !bodyCode.isEmpty {
+        let quick = await parser.loadVerificationCodeQuick(for: message.id)
+        if let bodyCode = quick.code, !bodyCode.isEmpty {
             return (bodyCode, false)
         }
         // Envelope Index rows can commit 1-4 seconds before Mail.app finishes flushing the `.emlx` file.
-        if body.loadStatus != .ready {
+        if quick.loadStatus != .ready || quick.isPartial {
             return (nil, true)
         }
         return (nil, false)
@@ -168,8 +168,8 @@ extension AppViewModel {
                 if self.pendingReadOverrides[rowID]?.isRead == true { return }
                 if let current = self.messages.first(where: { $0.id == rowID }), current.isRead { return }
 
-                let body = await parser.loadBody(for: rowID)
-                if let code = body.verificationCode, !code.isEmpty {
+                let quick = await parser.loadVerificationCodeQuick(for: rowID)
+                if let code = quick.code, !code.isEmpty {
                     self.recordIncomingVerificationCode(code, for: message)
                     if self.notchOTPEnabled {
                         NotchOTPController.shared.showVerificationCode(
@@ -182,7 +182,7 @@ extension AppViewModel {
                     }
                     return
                 }
-                if body.loadStatus == .ready {
+                if quick.loadStatus == .ready && !quick.isPartial {
                     return
                 }
             }

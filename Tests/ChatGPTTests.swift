@@ -113,16 +113,16 @@ enum ChatGPTTests {
         offset += 1; _ = length()
         offset += 1; let nLength = length(); let n = Data(bytes[offset..<(offset + nLength)]); offset += nLength
         offset += 1; let eLength = length(); let e = Data(bytes[offset..<(offset + eLength)])
-        let keys = try JSONSerialization.data(withJSONObject: ["keys": [["kid": "fixture", "kty": "RSA", "alg": "RS256", "n": OAuthSubscriptionManager.base64URLEncode(n), "e": OAuthSubscriptionManager.base64URLEncode(e)]]])
+        let keys = try JSONSerialization.data(withJSONObject: ["keys": [["kid": "fixture", "kty": "RSA", "alg": "RS256", "n": ChatGPTProtocol.base64URLEncode(n), "e": ChatGPTProtocol.base64URLEncode(e)]]])
         let now = Date()
         func token(_ replacements: [String: Any] = [:], algorithm: String = "RS256") throws -> String {
             var claims: [String: Any] = ["iss": ChatGPTProtocol.issuer, "sub": "fixture-user", "aud": "oaiapp_fixture", "nonce": "nonce", "exp": now.timeIntervalSince1970 + 300]
             claims.merge(replacements) { _, new in new }
-            let header = OAuthSubscriptionManager.base64URLEncode(try JSONSerialization.data(withJSONObject: ["alg": algorithm, "kid": "fixture"]))
-            let body = OAuthSubscriptionManager.base64URLEncode(try JSONSerialization.data(withJSONObject: claims))
+            let header = ChatGPTProtocol.base64URLEncode(try JSONSerialization.data(withJSONObject: ["alg": algorithm, "kid": "fixture"]))
+            let body = ChatGPTProtocol.base64URLEncode(try JSONSerialization.data(withJSONObject: claims))
             let message = "\(header).\(body)"
             let signature = SecKeyCreateSignature(key, .rsaSignatureMessagePKCS1v15SHA256, Data(message.utf8) as CFData, nil)! as Data
-            return message + "." + OAuthSubscriptionManager.base64URLEncode(signature)
+            return message + "." + ChatGPTProtocol.base64URLEncode(signature)
         }
         let good = try token()
         let identity = try ChatGPTIDToken.verify(good, keys: keys, clientID: "oaiapp_fixture", nonce: "nonce", now: now)
@@ -132,7 +132,7 @@ enum ChatGPTTests {
         }
         try rejects("algorithm substitution") { _ = try ChatGPTIDToken.verify(token(algorithm: "none"), keys: keys, clientID: "oaiapp_fixture", nonce: "nonce", now: now) }
         var components = good.split(separator: ".").map(String.init)
-        components[1] = OAuthSubscriptionManager.base64URLEncode(Data(#"{"sub":"tampered"}"#.utf8))
+        components[1] = ChatGPTProtocol.base64URLEncode(Data(#"{"sub":"tampered"}"#.utf8))
         try rejects("signature tampering") { _ = try ChatGPTIDToken.verify(components.joined(separator: "."), keys: keys, clientID: "oaiapp_fixture", nonce: "nonce", now: now) }
     }
 

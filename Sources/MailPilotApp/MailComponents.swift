@@ -59,9 +59,6 @@ struct MessageRowView: View, Equatable {
     let tags: [MailSmartTag]
     let accountBadge: String?
     let accountEmail: String?
-    let accountCustomIconPath: String?
-    let accountPresetLogoID: String?
-    let accountSFSymbolName: String?
     let accountColor: Color
 
     var body: some View {
@@ -110,9 +107,6 @@ struct MessageRowView: View, Equatable {
                             AccountLogoView(
                                 accountID: message.accountID,
                                 email: accountEmail,
-                                customIconPath: accountCustomIconPath,
-                                presetLogoID: accountPresetLogoID,
-                                sfSymbolName: accountSFSymbolName,
                                 fallbackColor: accountColor,
                                 size: 13
                             )
@@ -230,65 +224,60 @@ struct MessageRowView: View, Equatable {
     }
 }
 
+enum AttachmentFileAppearance {
+    static func style(for ext: String) -> (icon: String, color: Color) {
+        switch ext.lowercased() {
+        case "pdf": return ("doc.richtext.fill", .red)
+        case "doc", "docx", "pages": return ("doc.text.fill", .blue)
+        case "xls", "xlsx", "csv", "numbers": return ("tablecells.fill", .green)
+        case "ppt", "pptx", "key": return ("play.rectangle.fill", .orange)
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return ("photo.fill", .purple)
+        case "zip", "rar", "7z", "tar", "gz": return ("archivebox.fill", .brown)
+        default: return ("doc.fill", .secondary)
+        }
+    }
+}
+
+private struct BrandLogoTile: View {
+    let image: NSImage
+    let size: CGFloat
+    let cornerRatio: CGFloat
+
+    var body: some View {
+        let radius = size * cornerRatio
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color.white)
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .padding(size * 0.14)
+        }
+        .frame(width: size, height: size)
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
+        )
+    }
+}
+
 struct AccountLogoView: View {
     let accountID: String
     let email: String?
-    var customIconPath: String? = nil
-    var presetLogoID: String? = nil
-    var sfSymbolName: String? = nil
     let fallbackColor: Color
     let size: CGFloat
 
     @ObservedObject private var avatarLoader = SenderAvatarLoader.shared
 
     var body: some View {
-        if let customImage = avatarLoader.customIcon(at: customIconPath) {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(Color.white)
-                Image(nsImage: customImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
-            }
-            .frame(width: size, height: size)
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
-            )
-        } else if let preset = PresetLogoOption.find(presetLogoID) {
-            PresetLogoTile(option: preset, size: size)
-        } else if let symbol = sfSymbolName, !symbol.isEmpty {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(fallbackColor.opacity(0.18))
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.56, weight: .medium))
-                    .foregroundStyle(fallbackColor)
-            }
-            .frame(width: size, height: size)
-        } else if accountID.uppercased() == "LOCAL" {
+        if accountID.uppercased() == "LOCAL" {
             Image(systemName: "desktopcomputer")
                 .font(.system(size: size * 0.62, weight: .medium))
                 .foregroundStyle(.secondary)
                 .frame(width: size, height: size)
         } else if let email, let logo = avatarLoader.accountLogo(for: email) {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(Color.white)
-                Image(nsImage: logo)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .padding(size * 0.14)
-            }
-            .frame(width: size, height: size)
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
-            )
+            BrandLogoTile(image: logo, size: size, cornerRatio: 0.26)
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
@@ -299,42 +288,6 @@ struct AccountLogoView: View {
             }
             .frame(width: size, height: size)
         }
-    }
-}
-
-struct AccountBadgePill: View {
-    let accountID: String
-    let label: String
-    let email: String?
-    var customIconPath: String? = nil
-    var presetLogoID: String? = nil
-    var sfSymbolName: String? = nil
-    let fallbackColor: Color
-
-    var body: some View {
-        HStack(spacing: 4) {
-            AccountLogoView(
-                accountID: accountID,
-                email: email,
-                customIconPath: customIconPath,
-                presetLogoID: presetLogoID,
-                sfSymbolName: sfSymbolName,
-                fallbackColor: fallbackColor,
-                size: 13
-            )
-            Text(label)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
-        )
-        .help(email ?? label)
     }
 }
 
@@ -408,20 +361,7 @@ struct SenderAvatarView: View {
 
     var body: some View {
         if let brandImage = avatarLoader.image(for: email) {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .fill(Color.white)
-                Image(nsImage: brandImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .padding(size * 0.14)
-            }
-            .frame(width: size, height: size)
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
-            )
+            BrandLogoTile(image: brandImage, size: size, cornerRatio: 0.28)
         } else {
             ZStack {
                 Circle()
@@ -605,5 +545,41 @@ struct PermissionGuideView: View {
         Rectangle()
             .fill(Color.white.opacity(0.14))
             .frame(width: 1, height: 46)
+    }
+}
+
+struct MarkdownTextView: View {
+    let text: String
+
+    var body: some View {
+        renderedText
+            .font(.system(size: 13))
+            .lineSpacing(3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+
+    private var renderedText: Text {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if let range = trimmed.range(of: #"^#{1,3}\s+"#, options: .regularExpression) {
+                    return "**\(trimmed[range.upperBound...])**"
+                }
+                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    return "• " + trimmed.dropFirst(2)
+                }
+                return String(line)
+            }
+            .joined(separator: "\n")
+        if let attr = try? AttributedString(
+            markdown: normalized,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(text)
     }
 }

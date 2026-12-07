@@ -17,22 +17,10 @@ extension SettingsView {
                     subtitle: "浏览器登录 · 原生直连"
                 )
                 modeCard(
-                    mode: .subscriptionCLI,
-                    icon: "terminal.fill",
-                    title: "订阅 CLI",
-                    subtitle: "复用 Claude / ChatGPT"
-                )
-                modeCard(
-                    mode: .oauthPKCE,
-                    icon: "safari.fill",
-                    title: "OAuth 登录",
-                    subtitle: "浏览器授权存钥匙串"
-                )
-                modeCard(
                     mode: .apiKey,
                     icon: "key.fill",
                     title: "API / 本地",
-                    subtitle: "Ollama / DeepSeek"
+                    subtitle: "Ollama / DeepSeek / OpenAI"
                 )
             }
             .disabled(ai.isChatGPTSigningIn || ai.isChatGPTSigningOut || ai.isTestingChatGPT || ai.isAIThinking)
@@ -42,10 +30,6 @@ extension SettingsView {
                 switch ai.aiConfig.authMode {
                 case .chatGPT:
                     chatGPTConfigCardBody
-                case .subscriptionCLI:
-                    cliConfigCardBody
-                case .oauthPKCE:
-                    oauthConfigCardBody
                 case .apiKey:
                     apiKeyConfigCardBody
                 }
@@ -53,16 +37,11 @@ extension SettingsView {
 
             // Privacy Card
             settingsCard {
-                Toggle(isOn: $ai.aiConfig.maskSensitiveData) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("发送前本地隐私脱敏")
-                            .font(.callout.weight(.medium))
-                        Text("自动隐藏手机号、邮箱地址、银行卡号及 API 密钥后再发送给云端模型")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
+                settingsToggleRow(
+                    title: "发送前本地隐私脱敏",
+                    subtitle: "自动隐藏手机号、邮箱地址、银行卡号及 API 密钥后再发送给云端模型",
+                    isOn: $ai.aiConfig.maskSensitiveData
+                )
             }
         }
     }
@@ -273,45 +252,33 @@ extension SettingsView {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     case .success(let detail):
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .font(.callout)
-                            Text(detail)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.75)
-                        )
+                        connectionTestResultBanner(icon: "checkmark.circle.fill", color: .green, detail: detail, bold: true)
                     case .failure(let detail):
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                                .font(.callout)
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.red.opacity(0.28), lineWidth: 0.75)
-                        )
+                        connectionTestResultBanner(icon: "exclamationmark.triangle.fill", color: .red, detail: detail, bold: false)
                     }
                 }
             }
         }
+    }
+
+    private func connectionTestResultBanner(icon: String, color: Color, detail: String, bold: Bool) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .font(.callout)
+            Text(detail)
+                .font(bold ? .caption.weight(.medium) : .caption)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.095), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(color.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private func modeCard(mode: AIAuthMode, icon: String, title: String, subtitle: String) -> some View {
@@ -365,186 +332,6 @@ extension SettingsView {
             .shadow(color: BrandPalette.floatingCardShadow(for: colorScheme), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
-    }
-
-    private var cliConfigCardBody: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("选择本机订阅服务")
-                    .font(.callout.weight(.semibold))
-                Spacer()
-                Button("刷新检测") {
-                    ai.refreshAuthStatuses()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            VStack(spacing: 8) {
-                ForEach(SubscriptionCLIProvider.allCases) { provider in
-                    let status = ai.cliStatuses.first(where: { $0.provider == provider })
-                    let isSelected = ai.aiConfig.cliProvider == provider
-                    HStack(spacing: 10) {
-                        Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(provider.displayName)
-                                .font(.callout.weight(isSelected ? .medium : .regular))
-                            Text(status?.executablePath ?? "未检测到 \(provider.rawValue)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(status?.isInstalled == true ? Color.green : Color.secondary)
-                        }
-                        Spacer()
-                        if status?.isInstalled == true {
-                            Button("终端登录") {
-                                ai.openCLILoginInTerminal(provider)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(10)
-                    .background(
-                        isSelected ? Color.accentColor.opacity(0.07) : Color.secondary.opacity(0.04),
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        ai.aiConfig.cliProvider = provider
-                    }
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("模型选择（自动同步最新模型）")
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    Button("刷新模型") {
-                        ai.refreshAvailableModels()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                HStack(spacing: 8) {
-                    Picker("", selection: $ai.aiConfig.cliModelOverride) {
-                        Text("默认模型（跟随订阅）").tag("")
-                        ForEach(ai.availableModels) { option in
-                            Text(option.displayName).tag(option.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 220)
-
-                    TextField("或输入自定义模型名", text: $ai.aiConfig.cliModelOverride)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("自定义可执行路径（可选）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("留空自动探测 Homebrew / ~/.local/bin", text: $ai.aiConfig.cliCustomPath)
-                    .textFieldStyle(.roundedBorder)
-            }
-        }
-    }
-
-    private var oauthConfigCardBody: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("OAuth 平台")
-                    .font(.callout.weight(.medium))
-                Spacer()
-                Picker("", selection: $ai.aiConfig.oauth.kind) {
-                    ForEach(OAuthProviderKind.allCases) { kind in
-                        Text(kind.displayName).tag(kind)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 240)
-                .onChange(of: ai.aiConfig.oauth.kind) { _, newKind in
-                    if newKind == .openRouter {
-                        ai.aiConfig.oauth.authorizationURL = "https://openrouter.ai/auth"
-                        ai.aiConfig.oauth.tokenURL = "https://openrouter.ai/api/v1/auth/keys"
-                        ai.aiConfig.oauth.apiBaseURL = "https://openrouter.ai/api/v1"
-                    }
-                    ai.refreshAuthStatuses()
-                }
-            }
-
-            HStack {
-                if let bundle = ai.oauthTokenBundle {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label("已登录：\(bundle.accountLabel ?? "订阅账号")", systemImage: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                            .font(.callout.weight(.medium))
-                        Text("令牌已加密保存于 macOS 系统钥匙串")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("退出登录", role: .destructive) {
-                        ai.signOutOAuth()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                } else {
-                    Button {
-                        ai.startOAuthSignIn()
-                    } label: {
-                        if ai.isOAuthSigningIn {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("等待浏览器授权...")
-                            }
-                        } else {
-                            Label("通过浏览器登录订阅账号", systemImage: "safari")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(ai.isOAuthSigningIn)
-                    Spacer()
-                }
-            }
-
-            if let msg = ai.oauthStatusMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("模型名称")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Picker("", selection: $ai.aiConfig.oauth.model) {
-                        ForEach(ai.currentSuggestedModels, id: \.self) { m in
-                            Text(m).tag(m)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 210)
-                    TextField("自定义模型", text: $ai.aiConfig.oauth.model)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
-
-            if ai.aiConfig.oauth.kind == .customPKCE {
-                VStack(alignment: .leading, spacing: 8) {
-                    labeledField("Authorization URL", text: $ai.aiConfig.oauth.authorizationURL)
-                    labeledField("Token URL", text: $ai.aiConfig.oauth.tokenURL)
-                    labeledField("Client ID", text: $ai.aiConfig.oauth.clientID)
-                    labeledField("API Base URL", text: $ai.aiConfig.oauth.apiBaseURL)
-                }
-            }
-        }
     }
 
     private var apiKeyConfigCardBody: some View {

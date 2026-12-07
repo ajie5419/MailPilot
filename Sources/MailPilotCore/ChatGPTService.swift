@@ -114,7 +114,7 @@ public actor ChatGPTService {
         let current = try load()
         let existing = newAccount ? nil : current.registrations.first { $0.id == current.selectedID }
         let verifier = try ChatGPTProtocol.random()
-        let challenge = OAuthSubscriptionManager.base64URLEncode(Data(SHA256.hash(data: Data(verifier.utf8))))
+        let challenge = ChatGPTProtocol.base64URLEncode(Data(SHA256.hash(data: Data(verifier.utf8))))
         let state = try ChatGPTProtocol.random()
         let nonce = try ChatGPTProtocol.random()
         let callback = try ChatGPTCallbackServer(state: state)

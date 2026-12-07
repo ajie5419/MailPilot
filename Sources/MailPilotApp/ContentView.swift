@@ -158,9 +158,6 @@ struct ContentView: View {
                                     AccountLogoView(
                                         accountID: group.id,
                                         email: group.email,
-                                        customIconPath: group.customIconPath,
-                                        presetLogoID: group.presetLogoID,
-                                        sfSymbolName: group.sfSymbolName,
                                         fallbackColor: viewModel.accountBadgeColor(for: group.id),
                                         size: 16
                                     )
@@ -513,9 +510,6 @@ struct ContentView: View {
                 tags: viewModel.tags(for: msg),
                 accountBadge: viewModel.isUnifiedView ? viewModel.accountShortUsername(for: msg.accountID) : nil,
                 accountEmail: viewModel.accountEmail(for: msg.accountID),
-                accountCustomIconPath: viewModel.accountCustomIconPath(for: msg.accountID),
-                accountPresetLogoID: viewModel.accountPresetLogoID(for: msg.accountID),
-                accountSFSymbolName: viewModel.accountSFSymbolName(for: msg.accountID),
                 accountColor: viewModel.accountBadgeColor(for: msg.accountID)
             )
             .equatable()
