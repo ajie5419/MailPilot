@@ -186,5 +186,9 @@ final class MailPilotCoreTests: XCTestCase {
         Manage your GitHub Actions notifications: https://github.com/settings/notifications?email_token=XYZ
         """
         XCTAssertEqual(TranslationTextCleaner.clean(gh), "Jobs:\n• Build failed (3 annotations)")
+        XCTAssertEqual(
+            TranslationTextCleaner.clean("For details on the failure, see: https://github.com/org/repo/runs/1"),
+            "For details on the failure, see:"
+        )
     }
 }

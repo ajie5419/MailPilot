@@ -42,6 +42,10 @@ public enum TranslationTextCleaner {
     private static let punctuationOnlyLineRegex = try? NSRegularExpression(
         pattern: #"^[\s\p{P}\p{S}]+$"#
     )
+    private static let danglingURLLabelRegex = try? NSRegularExpression(
+        pattern: #"^(?:(?:view|open|see|check|read|show)\s+(?:results?|details?|more|logs?|run|workflow|build|issue|pr|pull\s+request|thread|comment|invoice|order|receipt|message|online|in\s+browser|on\s+github)|(?:more\s+(?:info|details)|details?|results?|link|url|website|source|learn\s+more|read\s+more|track\s+(?:order|package|shipment)|reply\s+to\s+this\s+email\s+directly\s+or\s+view\s+it\s+on\s+github)|(?:查看|打开|前往)(?:结果|详情|日志|链接|原文|订单|账单|发票|更多)|(?:详情|结果|链接|网址|原文链接|了解更多))$"#,
+        options: [.caseInsensitive]
+    )
     private static let boilerplateLineRegexes: [NSRegularExpression] = [
         // "View in browser" / "Open online" banners
         #"^(?:view|open|read)\s+(?:this\s+)?(?:email|message|newsletter)?\s*(?:in\s+(?:your\s+)?(?:web\s+)?browser|online)\b.*$"#,
@@ -220,15 +224,16 @@ public enum TranslationTextCleaner {
         return result.trimmingCharacters(in: .whitespaces)
     }
 
-    /// Drops short label-only lines left dangling with a trailing colon after their URL was stripped,
-    /// e.g. `"View results: https://..."` -> `"View results:"`, while keeping non-URL headers like `"Jobs:"`.
+    /// Drops recognized link-navigation labels left dangling with a trailing colon after their URL was stripped
+    /// (e.g. `"View results: https://..."` -> `"View results:"`), while preserving explanatory clauses
+    /// (e.g. `"For details on the failure, see: https://..."`) and non-URL headers like `"Jobs:"`.
     private static func isDanglingURLLabelLine(_ line: String) -> Bool {
         guard line.count <= 80, line.hasSuffix(":") || line.hasSuffix("：") else {
             return false
         }
-        let prefix = line.dropLast()
-        let sentenceTerminators = CharacterSet(charactersIn: ".!?。！？")
-        return prefix.unicodeScalars.allSatisfy { !sentenceTerminators.contains($0) }
+        let label = String(line.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return true }
+        return matches(danglingURLLabelRegex, in: label)
     }
 
     private static func isNoiseLine(_ line: String) -> Bool {

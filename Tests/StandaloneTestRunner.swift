@@ -1103,6 +1103,12 @@ struct StandaloneTestRunner {
             "Jobs:\n• Build and Test failed (3 annotations)",
             "GitHub Actions email keeps Jobs list and strips View results, --, subscription footer, and notification URL"
         )
+        let explanatoryWithURL = "For details on the failure, see: https://github.com/org/repo/actions/runs/1"
+        assertEqual(
+            TranslationTextCleaner.clean(explanatoryWithURL),
+            "For details on the failure, see:",
+            "preserves explanatory clause before a stripped URL"
+        )
 
         print("ALL 40 CORE TEST SUITES PASSED")
         try await ChatGPTTests.run()
