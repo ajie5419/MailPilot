@@ -173,20 +173,14 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             """
             let stmt = try prepareStatement(sql, on: db)
             defer { sqlite3_finalize(stmt) }
-            let maxRowID: Int64
-            let messageCount: Int64
-            let unreadCount: Int64
-            let flaggedCount: Int64
-            let mailboxChecksum: Int64
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                maxRowID = sqlite3_column_int64(stmt, 0)
-                messageCount = sqlite3_column_int64(stmt, 1)
-                unreadCount = sqlite3_column_int64(stmt, 2)
-                flaggedCount = sqlite3_column_int64(stmt, 3)
-                mailboxChecksum = sqlite3_column_int64(stmt, 4)
-            } else {
-                maxRowID = 0; messageCount = 0; unreadCount = 0; flaggedCount = 0; mailboxChecksum = 0
+            guard try nextIndexRow(stmt, db) else {
+                throw MailAccessError.queryFailed(message: "未能读取邮件变更信息")
             }
+            let maxRowID = sqlite3_column_int64(stmt, 0)
+            let messageCount = sqlite3_column_int64(stmt, 1)
+            let unreadCount = sqlite3_column_int64(stmt, 2)
+            let flaggedCount = sqlite3_column_int64(stmt, 3)
+            let mailboxChecksum = sqlite3_column_int64(stmt, 4)
 
             var labelsCount: Int64 = 0
             var labelsChecksum: Int64 = 0
@@ -198,10 +192,11 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 """
                 let labelStmt = try prepareStatement(labelSQL, on: db)
                 defer { sqlite3_finalize(labelStmt) }
-                if sqlite3_step(labelStmt) == SQLITE_ROW {
-                    labelsCount = sqlite3_column_int64(labelStmt, 0)
-                    labelsChecksum = sqlite3_column_int64(labelStmt, 1)
+                guard try nextIndexRow(labelStmt, db) else {
+                    throw MailAccessError.queryFailed(message: "未能读取邮件标签变更信息")
                 }
+                labelsCount = sqlite3_column_int64(labelStmt, 0)
+                labelsChecksum = sqlite3_column_int64(labelStmt, 1)
             }
 
             return ChangeSignature(
@@ -259,7 +254,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
 
             var results: [MailboxInfo] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try nextIndexRow(stmt, db) {
                 let id = sqlite3_column_int64(stmt, 0)
                 let url = columnText(stmt, 1)
                 let unread = Int(sqlite3_column_int64(stmt, 2))

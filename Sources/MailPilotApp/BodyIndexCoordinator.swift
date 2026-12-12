@@ -60,8 +60,14 @@ final class BodyIndexCoordinator: ObservableObject {
         resumeCursorRowID = nil
     }
 
-    func connect(reader: EnvelopeIndexReader, parser: EmlxParser) {
+    func disconnect() {
+        indexingTask?.cancel()
+        isClearingOrRebuilding = false
         resetProgress()
+    }
+
+    func connect(reader: EnvelopeIndexReader, parser: EmlxParser) {
+        disconnect()
         scheduleIndexing(visiblePriority: [], reader: reader, parser: parser)
     }
 
@@ -141,13 +147,15 @@ final class BodyIndexCoordinator: ObservableObject {
         indexingTask?.cancel()
         indexingTask = nil
         resetProgress()
+        let operation = revision
         errorMessage = nil
         let ftsIndex = index
         Task { [weak self] in
             await previousTask?.value
-            guard let self else { return }
+            guard let self, self.revision == operation else { return }
             do {
                 try await ftsIndex.clearAll()
+                guard self.revision == operation else { return }
                 self.deletedRowIDsInFlight.removeAll()
                 self.indexedBodyCount = 0
                 self.errorMessage = nil
@@ -161,6 +169,7 @@ final class BodyIndexCoordinator: ObservableObject {
                     forceFullSweep: true
                 )
             } catch {
+                guard self.revision == operation else { return }
                 self.isClearingOrRebuilding = false
                 self.errorMessage = error.localizedDescription
                 onToast("清空正文索引失败：\(error.localizedDescription)")
@@ -192,20 +201,23 @@ final class BodyIndexCoordinator: ObservableObject {
         indexingTask?.cancel()
         indexingTask = nil
         resetProgress()
+        let operation = revision
         errorMessage = nil
         let ftsIndex = index
         Task { [weak self] in
             await previousTask?.value
-            guard let self else { return }
-            defer { self.isClearingOrRebuilding = false }
+            guard let self, self.revision == operation else { return }
+            defer { if self.revision == operation { self.isClearingOrRebuilding = false } }
             do {
                 try await ftsIndex.clearAll()
+                guard self.revision == operation else { return }
                 self.deletedRowIDsInFlight.removeAll()
                 self.indexedBodyCount = 0
                 self.errorMessage = nil
                 self.onIndexCleared?()
                 onToast("已清空本地正文全文搜索缓存")
             } catch {
+                guard self.revision == operation else { return }
                 self.errorMessage = error.localizedDescription
                 onToast("清空本地正文缓存失败：\(error.localizedDescription)")
             }
@@ -415,6 +427,7 @@ final class BodyIndexCoordinator: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
+                    guard !Task.isCancelled else { return }
                     self?.errorMessage = error.localizedDescription
                 }
             }

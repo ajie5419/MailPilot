@@ -327,6 +327,14 @@ enum PerformanceTests {
         guard await index.searchRowIDs(query: "automaticword") == [1] else {
             throw Failure("Idle mailbox should index delayed body without a UI or WAL event")
         }
+        // A queued rebuild from the old connection must not clear the replacement's index.
+        var obsoleteFeedback = false
+        coordinator.rebuild(visiblePriority: [], reader: reader, parser: parser) { _ in obsoleteFeedback = true }
+        coordinator.connect(reader: reader, parser: parser)
+        await coordinator.waitForCurrentSweep()
+        guard !obsoleteFeedback, !coordinator.needsFullSweep, coordinator.indexedBodyCount == 1 else {
+            throw Failure("A reconnect supersedes a pending rebuild")
+        }
         await withCheckedContinuation { continuation in
             coordinator.clear { _ in continuation.resume() }
         }
