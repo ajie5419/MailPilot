@@ -179,8 +179,9 @@ final class BodyIndexCoordinator: ObservableObject {
             do {
                 // 1. Prune deleted / removed messages from local FTS5 cache once per session sweep
                 if shouldPruneStale, let reader {
-                    let allCached = await ftsIndex.allIndexedRowIDs()
-                    if !Task.isCancelled, !allCached.isEmpty, let liveIDs = try? reader.existingRowIDs(in: allCached) {
+                    let allCached = try await ftsIndex.allIndexedRowIDs()
+                    if !Task.isCancelled, !allCached.isEmpty {
+                        let liveIDs = try reader.existingRowIDs(in: allCached)
                         let staleIDs = allCached.filter { !liveIDs.contains($0) }
                         if !Task.isCancelled, !staleIDs.isEmpty {
                             try await ftsIndex.deleteRowIDs(staleIDs)
@@ -200,7 +201,7 @@ final class BodyIndexCoordinator: ObservableObject {
                 func indexChunk(_ chunk: [MailMessageSummary]) async throws {
                     let unique = chunk.filter { processedIDs.insert($0.id).inserted }
                     guard !unique.isEmpty else { return }
-                    let storedVersions = await ftsIndex.indexedVersions(in: unique.map(\.id))
+                    let storedVersions = try await ftsIndex.indexedVersions(in: unique.map(\.id))
                     var batch: [(rowID: Int64, subject: String, sender: String, body: String, fileMTime: Double, hasAttachments: Bool)] = []
                     func flushBatch() async throws {
                         guard !batch.isEmpty else { return }
@@ -219,7 +220,7 @@ final class BodyIndexCoordinator: ObservableObject {
                         }
                         let racedDeleted = committedIDs.filter { postUpsertDeleted.contains($0) }
                         if !racedDeleted.isEmpty {
-                            try? await ftsIndex.deleteRowIDs(racedDeleted)
+                            try await ftsIndex.deleteRowIDs(racedDeleted)
                             let racedSet = Set(racedDeleted)
                             committedIDs.removeAll { racedSet.contains($0) }
                         }
@@ -271,8 +272,8 @@ final class BodyIndexCoordinator: ObservableObject {
                     let pageSize = 200
                     var cursorRowID: Int64? = initialCursor
                     while !Task.isCancelled {
-                        guard let page = try? reader.fetchIndexableMessages(beforeRowID: cursorRowID, limit: pageSize),
-                              !page.isEmpty else {
+                        let page = try reader.fetchIndexableMessages(beforeRowID: cursorRowID, limit: pageSize)
+                        guard !page.isEmpty else {
                             break
                         }
                         try await indexChunk(page)
@@ -306,6 +307,7 @@ final class BodyIndexCoordinator: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     self?.errorMessage = error.localizedDescription
                 }

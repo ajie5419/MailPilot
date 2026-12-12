@@ -555,15 +555,13 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 let chunk = Array(candidates[start..<end])
                 let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
                 let sql = "SELECT ROWID FROM messages WHERE ROWID IN (\(placeholders))\(deletedCond);"
-                var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    for (idx, id) in chunk.enumerated() {
-                        sqlite3_bind_int64(stmt, Int32(idx + 1), id)
-                    }
-                    while sqlite3_step(stmt) == SQLITE_ROW {
-                        present.insert(sqlite3_column_int64(stmt, 0))
-                    }
-                    sqlite3_finalize(stmt)
+                let stmt = try prepareStatement(sql, on: db)
+                defer { sqlite3_finalize(stmt) }
+                for (idx, id) in chunk.enumerated() {
+                    try checkBinding(sqlite3_bind_int64(stmt, Int32(idx + 1), id), db)
+                }
+                while try nextIndexRow(stmt, db) {
+                    present.insert(sqlite3_column_int64(stmt, 0))
                 }
                 start = end
             }
@@ -572,6 +570,21 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
     }
 
     /// Pages through all non-deleted, non-junk/trash messages using O(log N) primary-key cursor pagination.
+    // A partial result must never authorize cache pruning or advance a sweep cursor.
+    private func nextIndexRow(_ stmt: OpaquePointer, _ db: OpaquePointer) throws -> Bool {
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func checkBinding(_ code: Int32, _ db: OpaquePointer) throws {
+        guard code == SQLITE_OK else {
+            throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     public func fetchIndexableMessages(beforeRowID: Int64?, limit: Int = 200) throws -> [MailMessageSummary] {
         try withReadOnlyDB { db in
             let schema = messageSchema(db: db)
@@ -595,13 +608,13 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
 
             var bindIdx: Int32 = 1
             if let beforeRowID {
-                sqlite3_bind_int64(stmt, bindIdx, beforeRowID)
+                try checkBinding(sqlite3_bind_int64(stmt, bindIdx, beforeRowID), db)
                 bindIdx += 1
             }
-            sqlite3_bind_int(stmt, bindIdx, Int32(max(1, limit)))
+            try checkBinding(sqlite3_bind_int(stmt, bindIdx, Int32(clamping: max(1, limit))), db)
 
             var items: [MailMessageSummary] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try nextIndexRow(stmt, db) {
                 items.append(hydrateMessageSummary(from: stmt))
             }
             return items
@@ -811,7 +824,13 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             let reopened = try openReadOnly()
             pooledDB = reopened
             pooledInode = Self.fileInode(atPath: databaseURL.path)
-            return try body(reopened)
+            do {
+                return try body(reopened)
+            } catch {
+                // The retry may have cached an empty schema during a Mail database rebuild.
+                resetSchemaCaches()
+                throw error
+            }
         }
     }
 

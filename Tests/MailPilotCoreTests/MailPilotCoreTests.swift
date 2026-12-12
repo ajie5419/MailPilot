@@ -139,7 +139,7 @@ final class MailPilotCoreTests: XCTestCase {
             }
         }
 
-        let remaining = await index.allIndexedRowIDs()
+        let remaining = try await index.allIndexedRowIDs()
         XCTAssertEqual(remaining, [1])
     }
 

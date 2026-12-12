@@ -424,7 +424,7 @@ struct StandaloneTestRunner {
         assertEqual(inboxOnlyHits.count, 101, "all 101 inbox hits returned even behind 2,200 archive hits")
         let tailHits = await bigFTS.searchRowIDs(query: "TAILMARKER_99999")
         assertEqual(tailHits, [101], "long email tail beyond 32,000 chars is searchable")
-        let versions = await bigFTS.indexedVersions(in: [101])
+        let versions = try await bigFTS.indexedVersions(in: [101])
         assertEqual(versions[101], 100.0, "indexedVersions returns stored file_mtime")
 
         // 26. Quoted-printable CRLF soft line break regression (`hello=\r\nworld` -> `helloworld`)
@@ -586,6 +586,45 @@ struct StandaloneTestRunner {
         assertEqual(collectedIDs.first, 1050, "keyset starts at highest ROWID")
         assertEqual(collectedIDs.last, 1, "keyset finishes at lowest ROWID")
 
+        assertEqual(try keysetReader.existingRowIDs(in: collectedIDs), Set(collectedIDs), "prune checks all chunks")
+        let brokenURL = keysetDBURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: brokenURL) }
+        var brokenDB: OpaquePointer?
+        assertEqual(sqlite3_open(brokenURL.path, &brokenDB), SQLITE_OK, "open failing prune fixture")
+        defer { sqlite3_close(brokenDB) }
+        let brokenReader = EnvelopeIndexReader(mailVersionURL: brokenURL.deletingLastPathComponent(), databaseURL: brokenURL)
+        do {
+            _ = try brokenReader.existingRowIDs(in: [1])
+            fatalError("missing messages table must not report deleted mail")
+        } catch MailAccessError.queryFailed { }
+        let failingView = """
+        CREATE VIEW messages AS SELECT 1 AS ROWID, 0 AS deleted
+        UNION ALL SELECT 2, ('x' LIKE 'x' ESCAPE 'xx');
+        """
+        assertEqual(sqlite3_exec(brokenDB, failingView, nil, nil, nil), SQLITE_OK, "create runtime failure")
+        do {
+            _ = try brokenReader.existingRowIDs(in: [1, 2])
+            fatalError("step failure must not return partial live IDs")
+        } catch MailAccessError.queryFailed { }
+
+        var sweepFaultDB: OpaquePointer?
+        assertEqual(sqlite3_open(keysetDBURL.path, &sweepFaultDB), SQLITE_OK, "open sweep fault fixture")
+        let faultSQL = """
+        ALTER TABLE messages RENAME TO original_messages;
+        CREATE VIEW messages AS SELECT ROWID AS ROWID, message_id, subject, sender,
+          CASE WHEN ROWID = 849 THEN ('x' LIKE 'x' ESCAPE 'xx') ELSE date_received END AS date_received,
+          read, flagged, deleted, mailbox FROM original_messages;
+        """
+        assertEqual(sqlite3_exec(sweepFaultDB, faultSQL, nil, nil, nil), SQLITE_OK, "inject second-page failure")
+        do {
+            _ = try keysetReader.fetchIndexableMessages(beforeRowID: 851, limit: 200)
+            fatalError("interrupted page must not count as end of history")
+        } catch MailAccessError.queryFailed { }
+        assertEqual(sqlite3_exec(sweepFaultDB, "DROP VIEW messages; ALTER TABLE original_messages RENAME TO messages;", nil, nil, nil), SQLITE_OK, "restore readable history")
+        sqlite3_close(sweepFaultDB)
+        let resumed = try keysetReader.fetchIndexableMessages(beforeRowID: 851, limit: 200)
+        assertEqual(resumed.map(\.id), Array(collectedIDs[200..<400]), "retry from last complete cursor")
+
         // 32. Bounded top-K search hydration keeps newer inbox hit even at low ROWID without hydrating all hits
         let allHitIDs = (1...1050).reversed().map { Int64($0) }
         let boundedPage = try keysetReader.fetchMessagePage(onlyInbox: true, searchQuery: "NoTitleMatch", bodyHitIDs: allHitIDs, limit: 50)
@@ -639,7 +678,7 @@ struct StandaloneTestRunner {
             }
         }
         assertTrue(threwWriteError, "mid-batch SQLite failure throws BodySearchIndexError.sqliteError")
-        assertEqual(await rollbackIndex.allIndexedRowIDs(), [1], "failed batch rolls back row 2 atomically and preserves row 1")
+        assertEqual(try await rollbackIndex.allIndexedRowIDs(), [1], "failed batch rolls back row 2 atomically and preserves row 1")
         assertEqual(await rollbackIndex.searchRowIDs(query: "partial_should_rollback"), [], "rolled-back row leaves no FTS tokens")
 
         var recoverDB: OpaquePointer?
