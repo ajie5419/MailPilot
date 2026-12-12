@@ -824,7 +824,13 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             let reopened = try openReadOnly()
             pooledDB = reopened
             pooledInode = Self.fileInode(atPath: databaseURL.path)
-            return try body(reopened)
+            do {
+                return try body(reopened)
+            } catch {
+                // The retry may have cached an empty schema during a Mail database rebuild.
+                resetSchemaCaches()
+                throw error
+            }
         }
     }
 

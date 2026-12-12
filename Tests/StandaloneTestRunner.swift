@@ -599,7 +599,7 @@ struct StandaloneTestRunner {
         } catch MailAccessError.queryFailed { }
         let failingView = """
         CREATE VIEW messages AS SELECT 1 AS ROWID, 0 AS deleted
-        UNION ALL SELECT 2, abs(-9223372036854775808);
+        UNION ALL SELECT 2, ('x' LIKE 'x' ESCAPE 'xx');
         """
         assertEqual(sqlite3_exec(brokenDB, failingView, nil, nil, nil), SQLITE_OK, "create runtime failure")
         do {
@@ -612,7 +612,7 @@ struct StandaloneTestRunner {
         let faultSQL = """
         ALTER TABLE messages RENAME TO original_messages;
         CREATE VIEW messages AS SELECT ROWID AS ROWID, message_id, subject, sender,
-          CASE WHEN ROWID = 849 THEN abs(-9223372036854775808) ELSE date_received END AS date_received,
+          CASE WHEN ROWID = 849 THEN ('x' LIKE 'x' ESCAPE 'xx') ELSE date_received END AS date_received,
           read, flagged, deleted, mailbox FROM original_messages;
         """
         assertEqual(sqlite3_exec(sweepFaultDB, faultSQL, nil, nil, nil), SQLITE_OK, "inject second-page failure")
