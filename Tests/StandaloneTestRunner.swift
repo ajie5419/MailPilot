@@ -607,21 +607,21 @@ struct StandaloneTestRunner {
             fatalError("step failure must not return partial live IDs")
         } catch MailAccessError.queryFailed { }
 
-        var faultDB: OpaquePointer?
-        assertEqual(sqlite3_open(keysetDBURL.path, &faultDB), SQLITE_OK, "open sweep fault fixture")
+        var sweepFaultDB: OpaquePointer?
+        assertEqual(sqlite3_open(keysetDBURL.path, &sweepFaultDB), SQLITE_OK, "open sweep fault fixture")
         let faultSQL = """
         ALTER TABLE messages RENAME TO original_messages;
         CREATE VIEW messages AS SELECT ROWID AS ROWID, message_id, subject, sender,
           CASE WHEN ROWID = 849 THEN abs(-9223372036854775808) ELSE date_received END AS date_received,
           read, flagged, deleted, mailbox FROM original_messages;
         """
-        assertEqual(sqlite3_exec(faultDB, faultSQL, nil, nil, nil), SQLITE_OK, "inject second-page failure")
+        assertEqual(sqlite3_exec(sweepFaultDB, faultSQL, nil, nil, nil), SQLITE_OK, "inject second-page failure")
         do {
             _ = try keysetReader.fetchIndexableMessages(beforeRowID: 851, limit: 200)
             fatalError("interrupted page must not count as end of history")
         } catch MailAccessError.queryFailed { }
-        assertEqual(sqlite3_exec(faultDB, "DROP VIEW messages; ALTER TABLE original_messages RENAME TO messages;", nil, nil, nil), SQLITE_OK, "restore readable history")
-        sqlite3_close(faultDB)
+        assertEqual(sqlite3_exec(sweepFaultDB, "DROP VIEW messages; ALTER TABLE original_messages RENAME TO messages;", nil, nil, nil), SQLITE_OK, "restore readable history")
+        sqlite3_close(sweepFaultDB)
         let resumed = try keysetReader.fetchIndexableMessages(beforeRowID: 851, limit: 200)
         assertEqual(resumed.map(\.id), Array(collectedIDs[200..<400]), "retry from last complete cursor")
 
