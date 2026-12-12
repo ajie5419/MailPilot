@@ -37,7 +37,7 @@ enum AIContentProcessor {
         let fingerprint = contentFingerprint(subject: message.subject, body: body, includeAttachments: includeAttachments)
         let provider = config.authMode == .chatGPT
             ? [accountID ?? "", config.chatGPTModel ?? ""]
-            : [config.baseURL, config.model]
+            : [config.baseURL, config.model, accountID ?? ""]
         // Hash the scope so neither endpoint nor account details appear in the file.
         // Never include credentials. Bump the recipe version when changing prompts.
         let fields = [config.authMode.rawValue, message.accountID, String(message.id), fingerprint,

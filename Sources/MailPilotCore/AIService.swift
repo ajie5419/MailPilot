@@ -131,6 +131,7 @@ public struct AIService: Sendable {
         userMessage: String,
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
         let prepared = Self.prepareHistory(history, budget: contextBudget)
         let effectiveSystemPrompt: String
         if prepared.droppedCount > 0 {
@@ -153,7 +154,11 @@ public struct AIService: Sendable {
 
         switch config.authMode {
         case .chatGPT:
+            guard let accountID = config.expectedChatGPTAccountID else {
+                throw ChatGPTError.message("请先在设置中确认 ChatGPT 登录账号。")
+            }
             return try await ChatGPTService.shared.chat(
+                expectedAccountID: accountID,
                 model: config.chatGPTModel ?? "", instructions: processedSystem,
                 history: processedHistory, message: processedUser, onPartial: onPartial
             )

@@ -30,6 +30,7 @@ final class AIAssistantController: ObservableObject {
             if aiConfig.authMode != oldValue.authMode
                 || aiConfig.baseURL != oldValue.baseURL
                 || aiConfig.apiKey != oldValue.apiKey {
+                resetSession()
                 refreshAuthStatuses()
                 refreshAvailableModels()
             }
@@ -38,7 +39,14 @@ final class AIAssistantController: ObservableObject {
     @Published var availableModels: [ModelOption] = []
     @Published var isLoadingModels = false
     @Published var chatGPTAccounts: [ChatGPTAccount] = []
-    @Published var chatGPTAccount: ChatGPTAccount?
+    @Published var chatGPTAccount: ChatGPTAccount? {
+        didSet {
+            if aiConfig.authMode == .chatGPT,
+               oldValue?.id != chatGPTAccount?.id || oldValue?.signedIn != chatGPTAccount?.signedIn {
+                resetSession()
+            }
+        }
+    }
     @Published var chatGPTStatusMessage: String?
     @Published var chatGPTTestState: ChatGPTConnectionTestState = .idle
     @Published var isChatGPTSigningIn = false
@@ -68,6 +76,7 @@ final class AIAssistantController: ObservableObject {
     @Published var lastReadAttachmentNames: [String] = []
     @Published var lastCrossMailHitCount: Int = 0
 
+    var onSessionReset: (() -> Void)?
     var onShowToast: ((String) -> Void)?
     var onOpenAIPanel: (() -> Void)?
     var onOpenReplyDraft: ((MailMessageSummary, String) -> Void)?
@@ -88,7 +97,13 @@ final class AIAssistantController: ObservableObject {
     private static let aiConfigStorageKey = "MailPilot.AIConfig.v2"
     private static let includeAttachmentsKey = "MailPilot.IncludeAttachmentsInAI.v1"
 
-    init() {
+    init(config: AIConfig, includeAttachments: Bool) {
+        self.aiConfig = config
+        self.includeAttachmentsInAI = includeAttachments
+    }
+
+    convenience init() {
+        let config: AIConfig
         var shouldPersistMigratedConfig = true
         if let data = UserDefaults.standard.data(forKey: Self.aiConfigStorageKey),
            let decoded = try? JSONDecoder().decode(AIConfig.self, from: data) {
@@ -106,7 +121,7 @@ final class AIAssistantController: ObservableObject {
                       let storedKey = String(data: keyData, encoding: .utf8) {
                 migrated.apiKey = storedKey
             }
-            self.aiConfig = migrated
+            config = migrated
         } else {
             var fresh = AIConfig()
             let keyAccount = AIConfig.apiKeyKeychainAccount(for: fresh.baseURL)
@@ -114,9 +129,9 @@ final class AIAssistantController: ObservableObject {
                let storedKey = String(data: keyData, encoding: .utf8) {
                 fresh.apiKey = storedKey
             }
-            self.aiConfig = fresh
+            config = fresh
         }
-        self.includeAttachmentsInAI = DefaultsStore.bool(Self.includeAttachmentsKey, default: true)
+        self.init(config: config, includeAttachments: DefaultsStore.bool(Self.includeAttachmentsKey, default: true))
         if shouldPersistMigratedConfig {
             saveAIConfig()
         }
@@ -125,6 +140,22 @@ final class AIAssistantController: ObservableObject {
     func startInitialLoads() {
         refreshAuthStatuses()
         refreshAvailableModels()
+    }
+
+    var requestConfig: AIConfig {
+        var snapshot = aiConfig
+        if snapshot.authMode == .chatGPT, chatGPTAccount?.signedIn == true {
+            snapshot.expectedChatGPTAccountID = chatGPTAccount?.id
+        }
+        return snapshot
+    }
+
+    private func resetSession() {
+        resetForSelectedMessage(id: nil)
+        aiInput = ""
+        crossMailQAMode = false
+        chatGPTTestState = .idle
+        onSessionReset?()
     }
 
     // MARK: - Message Switch Reset
@@ -244,6 +275,7 @@ final class AIAssistantController: ObservableObject {
 
     func startChatGPTSignIn(newAccount: Bool = false) {
         guard !isChatGPTSigningIn, !isChatGPTSigningOut else { return }
+        if aiConfig.authMode == .chatGPT { resetSession() }
         isChatGPTSigningIn = true
         chatGPTStatusMessage = "请在浏览器中登录，并允许 MailPilot 使用 ChatGPT 订阅。"
         chatGPTLoginTask = Task {
@@ -270,6 +302,7 @@ final class AIAssistantController: ObservableObject {
     }
 
     func selectChatGPTAccount(_ id: String) {
+        if aiConfig.authMode == .chatGPT { resetSession() }
         modelLoadTask?.cancel()
         chatGPTTestState = .idle
         Task {
@@ -287,6 +320,7 @@ final class AIAssistantController: ObservableObject {
 
     func signOutChatGPT() {
         guard !isChatGPTSigningOut else { return }
+        if aiConfig.authMode == .chatGPT { resetSession() }
         isChatGPTSigningOut = true
         chatGPTTestState = .idle
         modelLoadTask?.cancel()
@@ -306,7 +340,7 @@ final class AIAssistantController: ObservableObject {
     }
 
     func testChatGPTConnection() {
-        guard !isTestingChatGPT else { return }
+        guard !isTestingChatGPT, let accountID = chatGPTAccount?.id else { return }
         let model = (aiConfig.chatGPTModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
             chatGPTTestState = .failure("请先选择一个可用模型后再验证。")
@@ -319,7 +353,7 @@ final class AIAssistantController: ObservableObject {
             defer { isTestingChatGPT = false }
             do {
                 let reply = try await ChatGPTService.shared.chat(
-                    model: model,
+                    expectedAccountID: accountID, model: model,
                     instructions: "",
                     history: [],
                     message: "Reply with exactly OK.",
@@ -345,19 +379,32 @@ final class AIAssistantController: ObservableObject {
 
     func updateAPIBaseURL(_ newBaseURL: String) {
         guard aiConfig.baseURL != newBaseURL else { return }
-        aiConfig.baseURL = newBaseURL
+        var updated = aiConfig
+        updated.baseURL = newBaseURL
         let keyAccount = AIConfig.apiKeyKeychainAccount(for: newBaseURL)
         if let data = KeychainStore.load(account: keyAccount),
            let stored = String(data: data, encoding: .utf8) {
-            aiConfig.apiKey = stored
+            updated.apiKey = stored
         } else {
-            aiConfig.apiKey = ""
+            updated.apiKey = ""
         }
+        aiConfig = updated
+    }
+
+    private func cacheAccountID(for config: AIConfig) -> String? {
+        if config.authMode == .chatGPT { return config.expectedChatGPTAccountID }
+        guard !config.apiKey.isEmpty else { return nil }
+        let account = AIConfig.apiKeyKeychainAccount(for: config.baseURL)
+        return UserDefaults.standard.string(forKey: "MailPilot.AICache." + account) ?? "initial"
     }
 
     func updateAPIKey(_ newKey: String) {
-        aiConfig.apiKey = newKey
         let keyAccount = AIConfig.apiKeyKeychainAccount(for: aiConfig.baseURL)
+        if newKey != aiConfig.apiKey {
+            // Rotate a non-secret cache namespace without persisting a key fingerprint.
+            UserDefaults.standard.set(UUID().uuidString, forKey: "MailPilot.AICache." + keyAccount)
+        }
+        aiConfig.apiKey = newKey
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             KeychainStore.delete(account: keyAccount)
@@ -392,9 +439,9 @@ final class AIAssistantController: ObservableObject {
     func summarizeSelectedEmailInline(forceRefresh: Bool = false) {
         let ctx = currentMessageContext?()
         guard let message = ctx?.message, let body = ctx?.body else { return }
-        let configSnapshot = aiConfig
+        let configSnapshot = requestConfig
         let includeAttachments = includeAttachmentsInAI
-        let accountID = chatGPTAccount?.id
+        let accountID = cacheAccountID(for: configSnapshot)
         inlineCardMode = .summary
         inlineNoticeText = nil
         let reqID = invalidateInlineRequest()
@@ -478,8 +525,8 @@ final class AIAssistantController: ObservableObject {
             translationTarget = target
         }
         let effectiveTarget = translationTarget
-        let configSnapshot = aiConfig
-        let accountID = chatGPTAccount?.id
+        let configSnapshot = requestConfig
+        let accountID = cacheAccountID(for: configSnapshot)
         inlineCardMode = .translation
         inlineAttachmentNames = []
         inlineNoticeText = nil
@@ -644,9 +691,9 @@ final class AIAssistantController: ObservableObject {
     func summarizeSelectedEmail() {
         let ctx = currentMessageContext?()
         guard let message = ctx?.message, let body = ctx?.body else { return }
-        let configSnapshot = aiConfig
+        let configSnapshot = requestConfig
         let includeAttachments = includeAttachmentsInAI
-        let accountID = chatGPTAccount?.id
+        let accountID = cacheAccountID(for: configSnapshot)
         let prompt = Self.conciseSummaryPrompt
         let targetID = message.id
         aiQueryTask?.cancel()
@@ -684,6 +731,7 @@ final class AIAssistantController: ObservableObject {
     }
 
     func analyzeAttachment(_ attachment: MailAttachment) {
+        let configSnapshot = requestConfig
         let ctx = currentMessageContext?()
         let message = ctx?.message
         onOpenAIPanel?()
@@ -734,7 +782,7 @@ final class AIAssistantController: ObservableObject {
                 """
                 await self.streamChatIntoBubble(
                     placeholderID: placeholderID,
-                    config: self.aiConfig,
+                    config: configSnapshot,
                     systemPrompt: systemContext,
                     history: [],
                     userMessage: prompt,
@@ -757,7 +805,7 @@ final class AIAssistantController: ObservableObject {
     }
 
     private func startMessageQuery(message: MailMessageSummary, body: ParsedMailBody, prompt: String, asDraft: Bool) {
-        let config = aiConfig
+        let config = requestConfig
         let includeAttachments = includeAttachmentsInAI
         aiQueryTask?.cancel()
         isAIThinking = true
@@ -826,7 +874,7 @@ final class AIAssistantController: ObservableObject {
         let placeholderID = UUID()
         aiMessages.append(AIChatMessage(id: placeholderID, role: .assistant, content: "正在检索本地邮件库…"))
         isAIThinking = true
-        let configSnapshot = aiConfig
+        let configSnapshot = requestConfig
         let historySnapshot = aiMessages.filter {
             $0.id != placeholderID && !$0.isError && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -992,7 +1040,7 @@ final class AIAssistantController: ObservableObject {
         let placeholderID = UUID()
         aiMessages.append(AIChatMessage(id: placeholderID, role: .assistant, content: ""))
         isAIThinking = true
-        let configSnapshot = configOverride ?? aiConfig
+        let configSnapshot = configOverride ?? requestConfig
 
         aiQueryTask = Task { [weak self] in
             guard let self else { return }

@@ -145,6 +145,7 @@ public actor ChatGPTService {
             guard value.registrations[index].subject == identity.subject else { throw ChatGPTError.message("注册账号不一致。") }
             value.registrations[index] = registration
         } else { value.registrations.append(registration) }
+        cancelRequests()
         value.selectedID = id
         try save(value)
     }
@@ -277,9 +278,14 @@ public actor ChatGPTService {
         return try ChatGPTProtocol.models(data)
     }
 
-    public func chat(model: String, instructions: String, history: [AIChatMessage], message: String,
+    public func chat(expectedAccountID: String, model: String, instructions: String, history: [AIChatMessage], message: String,
                      onPartial: (@Sendable (String) -> Void)?) async throws -> String {
+        try Task.checkCancellation()
+        let epoch = generation
+        guard try load().selectedID == expectedAccountID else { throw CancellationError() }
         var request = try await authorizedRequest(path: "/responses")
+        try Task.checkCancellation()
+        guard generation == epoch else { throw CancellationError() }
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -315,6 +321,9 @@ public actor ChatGPTService {
         let id = UUID()
         chats[id] = task
         defer { chats[id] = nil }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        guard generation == epoch else { throw CancellationError() }
+        return result
     }
 }

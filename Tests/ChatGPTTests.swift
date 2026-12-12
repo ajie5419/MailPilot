@@ -196,7 +196,14 @@ enum ChatGPTTests {
         try check(MockChatGPTHTTP.state.count() == 1, "concurrent refresh coalesced")
         let saved = try JSONDecoder().decode(ChatGPTVault.self, from: store.read()!)
         try check(saved.registrations[0].refreshToken == "fixture-rotated", "refresh rotation persisted")
-        let result = try await service.chat(model: "fixture-model", instructions: "", history: [], message: "test", onPartial: nil)
+        let beforeMismatch = MockChatGPTHTTP.state.lastBody()
+        do {
+            _ = try await service.chat(expectedAccountID: "previous-account", model: "fixture-model",
+                                       instructions: "", history: [], message: "private", onPartial: nil)
+            throw ChatGPTError.message("TEST FAILED: stale account accepted")
+        } catch is CancellationError {}
+        try check(MockChatGPTHTTP.state.lastBody() == beforeMismatch, "stale account blocked before inference")
+        let result = try await service.chat(expectedAccountID: original.id, model: "fixture-model", instructions: "", history: [], message: "test", onPartial: nil)
         try check(result == "OK", "URLSession streaming end to end")
         let body = try JSONSerialization.jsonObject(with: MockChatGPTHTTP.state.lastBody()) as! [String: Any]
         try check(body["model"] as? String == "fixture-model", "inference uses chosen account model")

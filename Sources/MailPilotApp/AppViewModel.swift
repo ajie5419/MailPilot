@@ -69,26 +69,6 @@ struct CachedAccountMeta {
     let color: Color
 }
 
-enum DefaultsStore {
-    static func bool(_ key: String, default fallback: Bool = false) -> Bool {
-        UserDefaults.standard.object(forKey: key) != nil
-            ? UserDefaults.standard.bool(forKey: key)
-            : fallback
-    }
-
-    static func codable<T: Decodable>(_ type: T.Type, forKey key: String, default fallback: T) -> T {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(type, from: data) else { return fallback }
-        return decoded
-    }
-
-    static func setCodable<T: Encodable>(_ value: T, forKey key: String) {
-        if let data = try? JSONEncoder().encode(value) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
-    }
-}
-
 @MainActor
 final class AppViewModel: ObservableObject {
     // MARK: - Child Coordinators (isolated ObservableObjects for scoped SwiftUI updates)
@@ -519,8 +499,11 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        ai.onSessionReset = { [weak self] in
+            self?.compose.discardPendingAIPolish()
+        }
         compose.currentAIConfig = { [weak self] in
-            self?.ai.aiConfig ?? AIConfig()
+            self?.ai.requestConfig ?? AIConfig()
         }
         compose.preferredSenderEmail = { [weak self] in
             self?.preferredSenderEmail() ?? ""
