@@ -429,6 +429,7 @@ struct ContentView: View {
                                 Button(isSearching ? "加载更多搜索结果" : "加载更多历史邮件") {
                                     viewModel.loadMoreMessages()
                                 }
+                                .disabled(viewModel.isLoadingPage)
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 Spacer()

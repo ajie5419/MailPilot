@@ -180,6 +180,9 @@ final class AppViewModel: ObservableObject {
                 reloadTask?.cancel()
                 snippetFetchTask?.cancel()
                 currentPageLimit = 200
+                nextPageCursor = nil
+                hasMoreMessages = false
+                isLoadingPage = false
                 scheduleSearchReload()
             }
         }
@@ -411,6 +414,9 @@ final class AppViewModel: ObservableObject {
     // MARK: - Internal State Shared Across Extensions
 
     var reader: EnvelopeIndexReader?
+    private var indexingReader: EnvelopeIndexReader?
+    private var nextPageCursor: EnvelopeIndexReader.PageCursor?
+    @Published private(set) var isLoadingPage = false
     var emlxParser: EmlxParser?
     let notificationManager = NotificationManager()
     var lastSeenMaxRowID: Int64?
@@ -683,7 +689,7 @@ final class AppViewModel: ObservableObject {
     func rebuildBodySearchIndex() {
         bodyIndex.rebuild(
             visiblePriority: messages,
-            reader: reader,
+            reader: indexingReader,
             parser: emlxParser,
             onToast: { [weak self] in self?.showToast($0) }
         )
@@ -692,7 +698,7 @@ final class AppViewModel: ObservableObject {
     func retryBodySearchIndexing() {
         bodyIndex.retry(
             visiblePriority: messages,
-            reader: reader,
+            reader: indexingReader,
             parser: emlxParser,
             onToast: { [weak self] in self?.showToast($0) }
         )
@@ -1282,6 +1288,8 @@ final class AppViewModel: ObservableObject {
         do {
             let discovered = try EnvelopeIndexReader.discoverDefault()
             self.reader = discovered
+            // Background sweeps must not hold the foreground reader's connection lock.
+            self.indexingReader = EnvelopeIndexReader(mailVersionURL: discovered.mailVersionURL, databaseURL: discovered.databaseURL)
             self.emlxParser = EmlxParser(mailRootURL: discovered.mailVersionURL)
             self.clearVerificationCodeCache()
             self.lastKnownChangeSignature = nil
@@ -1392,7 +1400,14 @@ final class AppViewModel: ObservableObject {
     }
 
     func reloadMessages() {
+        loadMessagePage(after: nil)
+    }
+
+    private func loadMessagePage(after cursor: EnvelopeIndexReader.PageCursor?) {
         guard let reader else { return }
+        let appending = cursor != nil
+        if !appending { nextPageCursor = nil }
+        isLoadingPage = true
         let mailboxID: Int64?
         let onlyInbox: Bool
         let onlyUnread: Bool
@@ -1438,7 +1453,7 @@ final class AppViewModel: ObservableObject {
         let effectiveOnlyAttachments = filterHasAttachments
         let effectiveSinceDate = filterDateRange.cutoffDate
         let currentTagSettings = tagSettings
-        let baseLimit = filterTag != nil ? max(400, currentPageLimit) : currentPageLimit
+        let baseLimit = appending ? 200 : currentPageLimit
         let indexCoordinator = bodyIndex
         reloadGeneration &+= 1
         let generation = reloadGeneration
@@ -1453,6 +1468,9 @@ final class AppViewModel: ObservableObject {
         snippetFetchTask?.cancel()
 
         reloadTask = Task { [weak self] in
+            defer {
+                if let self, self.reloadGeneration == generation { self.isLoadingPage = false }
+            }
             do {
                 // Return all matching ROWIDs globally (limit: nil) BEFORE applying mailbox/inbox filters in SQL
                 // so inbox hits behind thousands of non-inbox hits are never truncated to 0.
@@ -1483,11 +1501,12 @@ final class AppViewModel: ObservableObject {
                         bodyHitIDs: bodyHitIDs,
                         fallbackAttachmentRowIDs: fallbackAttachmentRowIDs,
                         limit: baseLimit,
+                        after: cursor,
                         predicate: tagPredicate
                     )
                     try Task.checkCancellation()
                     var pinnedMsg: MailMessageSummary?
-                    if let pinnedIDToInclude, !result.messages.contains(where: { $0.id == pinnedIDToInclude }) {
+                    if !appending, let pinnedIDToInclude, !result.messages.contains(where: { $0.id == pinnedIDToInclude }) {
                         pinnedMsg = try? reader.fetchMessages(byRowIDs: [pinnedIDToInclude], onlyInbox: onlyInbox).first
                     }
                     try Task.checkCancellation()
@@ -1519,6 +1538,20 @@ final class AppViewModel: ObservableObject {
                     return msg
                 }
 
+                self.nextPageCursor = page.nextCursor
+                var pageTags = precomputedTags
+                if appending {
+                    self.currentPageLimit += baseLimit
+                    let existing = Set(self.messages.map(\.id))
+                    filtered = self.messages + filtered.filter { !existing.contains($0.id) }
+                    if pinnedIDToInclude != nil || !self.sessionKeptUnreadMessages.isEmpty {
+                        filtered.sort {
+                            $0.dateReceived == $1.dateReceived ? $0.id > $1.id : $0.dateReceived > $1.dateReceived
+                        }
+                    }
+                    pageTags = self.cachedMessageTags.merging(precomputedTags) { _, new in new }
+                }
+
                 // Keep a jumped/pinned older inbox message present across both the initial jump and subsequent WAL reloads.
                 if let pinnedIDToInclude,
                    !filtered.contains(where: { $0.id == pinnedIDToInclude }),
@@ -1541,7 +1574,7 @@ final class AppViewModel: ObservableObject {
 
                 if self.sidebarSelection == .unread && trimmedQuery.isEmpty && !self.sessionKeptUnreadMessages.isEmpty {
                     let existingIDs = Set(filtered.map(\.id))
-                    var mergedTags = precomputedTags
+                    var mergedTags = pageTags
                     let keptExtras = self.sessionKeptUnreadMessages.values.filter {
                         !existingIDs.contains($0.id) && !self.pendingRemovedIDs.contains($0.id)
                     }
@@ -1559,7 +1592,7 @@ final class AppViewModel: ObservableObject {
                     }
                     self.cachedMessageTags = mergedTags
                 } else {
-                    self.cachedMessageTags = precomputedTags
+                    self.cachedMessageTags = pageTags
                 }
 
                 // Commit message page & selection immediately before any secondary awaits.
@@ -1639,8 +1672,8 @@ final class AppViewModel: ObservableObject {
 
                 if trimmedQuery.isEmpty && (messagesChanged || indexCoordinator.needsFullSweep) {
                     indexCoordinator.scheduleIndexing(
-                        visiblePriority: filtered,
-                        reader: self.reader,
+                        visiblePriority: appending ? page.messages : filtered,
+                        reader: self.indexingReader,
                         parser: self.emlxParser
                     )
                 }
@@ -1774,14 +1807,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func loadMoreMessages() {
-        let effectiveCurrent: Int
-        if case .smartTag = sidebarSelection {
-            effectiveCurrent = max(400, currentPageLimit)
-        } else {
-            effectiveCurrent = currentPageLimit
-        }
-        currentPageLimit = effectiveCurrent + 200
-        reloadMessages()
+        guard !isLoadingPage, hasMoreMessages, let nextPageCursor else { return }
+        loadMessagePage(after: nextPageCursor)
     }
 
     private func handleLiveFileChange() {
