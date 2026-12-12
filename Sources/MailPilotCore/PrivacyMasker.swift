@@ -15,12 +15,16 @@ public enum PrivacyMasker {
         (#"[A-Z0-9a-z._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "[EMAIL]")
     ]
 
+    private static let compiledRules = rules.compactMap { rule -> (NSRegularExpression, String)? in
+        guard let regex = try? NSRegularExpression(pattern: rule.pattern) else { return nil }
+        return (regex, rule.replacement)
+    }
+
     public static func mask(_ text: String) -> String {
         var result = text
-        for rule in rules {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern) else { continue }
+        for (regex, replacement) in compiledRules {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.replacement)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
         }
         return result
     }
