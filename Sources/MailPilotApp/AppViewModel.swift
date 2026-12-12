@@ -441,6 +441,9 @@ final class AppViewModel: ObservableObject {
         bodyIndex.onIndexedRowIDsUpdated = { [weak self] updatedIDs in
             self?.bodyLoader.invalidate(updatedIDs)
             self?.snippets.indexed(updatedIDs)
+            if let self, !self.searchQuery.isEmpty || self.filterHasAttachments {
+                self.scheduleSearchReload()
+            }
         }
         bodyIndex.onIndexCleared = { [weak self] in
             self?.snippets.clear()
@@ -448,6 +451,9 @@ final class AppViewModel: ObservableObject {
         bodyIndex.onRowIDsDeleted = { [weak self] deletedIDs in
             self?.bodyLoader.invalidate(deletedIDs)
             self?.snippets.remove(deletedIDs)
+            if let self, !self.searchQuery.isEmpty || self.filterHasAttachments {
+                self.scheduleSearchReload()
+            }
         }
 
         ai.onShowToast = { [weak self] msg in
@@ -1212,7 +1218,9 @@ final class AppViewModel: ObservableObject {
             self.bodyLoadTask?.cancel()
             self.bodyLoader = MessageBodyLoader()
             self.snippets.clear()
-            self.emlxParser = EmlxParser(mailRootURL: discovered.mailVersionURL)
+            let parser = EmlxParser(mailRootURL: discovered.mailVersionURL)
+            self.emlxParser = parser
+            if let indexingReader { bodyIndex.connect(reader: indexingReader, parser: parser) }
             if selectedMessageID != nil { loadSelectedMessageBody() }
             self.clearVerificationCodeCache()
             self.lastKnownChangeSignature = nil

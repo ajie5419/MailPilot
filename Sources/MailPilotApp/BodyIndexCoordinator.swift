@@ -15,6 +15,26 @@ final class BodyIndexCoordinator: ObservableObject {
     var onIndexCleared: (() -> Void)?
     var onRowIDsDeleted: (([Int64]) -> Void)?
 
+    /// Bounded fast retries supplement a rotating scan of every historical row.
+    private struct Progress: Sendable {
+        var newest: Int64 = 0
+        var historyBefore: Int64?
+        var pruneBefore: Int64?
+        var missing: [Int64] = []
+
+        mutating func record(_ ids: [Int64], unavailable: [Int64]) {
+            if !missing.isEmpty {
+                let checked = Set(ids)
+                missing.removeAll { checked.contains($0) }
+            }
+            missing.append(contentsOf: unavailable.prefix(512 - missing.count))
+        }
+    }
+
+    private var progress = Progress()
+    private var maintenanceTask: Task<Void, Never>?
+    private var revision: UInt64 = 0
+    private let maintenanceInterval: Duration
     private let index: BodySearchIndex
     private var indexingTask: Task<Void, Never>?
     private var isClearingOrRebuilding = false
@@ -23,8 +43,42 @@ final class BodyIndexCoordinator: ObservableObject {
     private var hasPrunedStale = false
     private var resumeCursorRowID: Int64?
 
-    init(index: BodySearchIndex = BodySearchIndex()) {
+    init(index: BodySearchIndex = BodySearchIndex(), maintenanceInterval: Duration = .seconds(60)) {
         self.index = index
+        self.maintenanceInterval = maintenanceInterval
+    }
+
+    deinit { maintenanceTask?.cancel() }
+
+    private func resetProgress() {
+        revision &+= 1
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+        progress = Progress()
+        hasCompletedFullSweep = false
+        hasPrunedStale = false
+        resumeCursorRowID = nil
+    }
+
+    func connect(reader: EnvelopeIndexReader, parser: EmlxParser) {
+        resetProgress()
+        scheduleIndexing(visiblePriority: [], reader: reader, parser: parser)
+    }
+
+    private func startMaintenance(reader: EnvelopeIndexReader, parser: EmlxParser) {
+        guard maintenanceTask == nil else { return }
+        let interval = maintenanceInterval
+        maintenanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                let current = self?.revision
+                await self?.waitForCurrentSweep()
+                guard !Task.isCancelled, let self else { return }
+                // Never cancel a newer foreground request while waiting for the previous sweep.
+                guard current == self.revision else { continue }
+                self.scheduleIndexing(visiblePriority: [], reader: reader, parser: parser, maintenance: true)
+            }
+        }
     }
 
     var needsFullSweep: Bool {
@@ -86,9 +140,7 @@ final class BodyIndexCoordinator: ObservableObject {
         let previousTask = indexingTask
         indexingTask?.cancel()
         indexingTask = nil
-        hasCompletedFullSweep = false
-        hasPrunedStale = false
-        resumeCursorRowID = nil
+        resetProgress()
         errorMessage = nil
         let ftsIndex = index
         Task { [weak self] in
@@ -129,7 +181,7 @@ final class BodyIndexCoordinator: ObservableObject {
             visiblePriority: visiblePriority,
             reader: reader,
             parser: parser,
-            forceFullSweep: false
+            maintenance: true
         )
     }
 
@@ -139,9 +191,7 @@ final class BodyIndexCoordinator: ObservableObject {
         let previousTask = indexingTask
         indexingTask?.cancel()
         indexingTask = nil
-        hasCompletedFullSweep = false
-        hasPrunedStale = false
-        resumeCursorRowID = nil
+        resetProgress()
         errorMessage = nil
         let ftsIndex = index
         Task { [weak self] in
@@ -170,10 +220,14 @@ final class BodyIndexCoordinator: ObservableObject {
         visiblePriority: [MailMessageSummary],
         reader: EnvelopeIndexReader?,
         parser: EmlxParser?,
-        forceFullSweep: Bool = false
+        forceFullSweep: Bool = false,
+        maintenance: Bool = false
     ) {
         guard !isClearingOrRebuilding, let parser else { return }
         let ftsIndex = index
+        if let reader { startMaintenance(reader: reader, parser: parser) }
+        revision &+= 1
+        let snapshot = progress
         let shouldRunFullSweep = forceFullSweep || !hasCompletedFullSweep
         let shouldPruneStale = shouldRunFullSweep && !hasPrunedStale
         let initialCursor = forceFullSweep ? nil : resumeCursorRowID
@@ -182,26 +236,38 @@ final class BodyIndexCoordinator: ObservableObject {
         indexingTask = Task.detached(priority: .background) { [weak self] in
             await previousTask?.value
             if Task.isCancelled { return }
+            var next = snapshot
             var processedIDs: Set<Int64> = []
             var anyChanges = false
 
             do {
-                // 1. Prune deleted / removed messages from local FTS5 cache once per session sweep
-                if shouldPruneStale, let reader {
-                    let allCached = try await ftsIndex.allIndexedRowIDs()
-                    if !Task.isCancelled, !allCached.isEmpty {
-                        let liveIDs = try reader.existingRowIDs(in: allCached)
-                        let staleIDs = allCached.filter { !liveIDs.contains($0) }
+                let incremental = maintenance && !shouldRunFullSweep
+                let pageSize = 200
+                if (shouldPruneStale || incremental), let reader {
+                    let cached: [Int64]
+                    if incremental {
+                        cached = try await ftsIndex.indexedRowIDs(before: next.pruneBefore, limit: pageSize)
+                        next.pruneBefore = cached.count == pageSize ? cached.last : nil
+                    } else {
+                        cached = try await ftsIndex.allIndexedRowIDs()
+                    }
+                    if !Task.isCancelled, !cached.isEmpty {
+                        let liveIDs = try reader.existingRowIDs(in: cached)
+                        let staleIDs = cached.filter { !liveIDs.contains($0) }
                         if !Task.isCancelled, !staleIDs.isEmpty {
+                            processedIDs.formUnion(staleIDs)
                             try await ftsIndex.deleteRowIDs(staleIDs)
                             anyChanges = true
+                            let count = await ftsIndex.totalIndexedCount()
                             await MainActor.run { [weak self] in
+                                self?.indexedBodyCount = count
                                 self?.onRowIDsDeleted?(staleIDs)
                             }
                         }
                     }
                     if !Task.isCancelled {
                         await MainActor.run { [weak self] in
+                            guard !Task.isCancelled else { return }
                             self?.hasPrunedStale = true
                         }
                     }
@@ -245,9 +311,17 @@ final class BodyIndexCoordinator: ObservableObject {
                         }
                     }
 
+                    var unavailable: [Int64] = []
                     for msg in unique {
                         if Task.isCancelled { break }
                         let result = await parser.loadPlainTextForIndexing(for: msg.id, cachedMTime: storedVersions[msg.id])
+                        switch result {
+                        case .unavailable: unavailable.append(msg.id)
+                        case .unchanged:
+                            if let version = storedVersions[msg.id], version < 0 { unavailable.append(msg.id) }
+                        case .parsed(_, _, let version):
+                            if version < 0 { unavailable.append(msg.id) }
+                        }
                         guard case let .parsed(plainText, attachmentNames, mtime) = result else { continue }
                         if Task.isCancelled { break }
                         let indexedBody: String
@@ -268,17 +342,29 @@ final class BodyIndexCoordinator: ObservableObject {
                             try await flushBatch()
                         }
                     }
-                    if !Task.isCancelled && !batch.isEmpty {
-                        try await flushBatch()
-                    }
+                    try Task.checkCancellation()
+                    try await flushBatch()
+                    next.record(unique.map(\.id), unavailable: unavailable)
                 }
 
                 // 2. Prioritize currently visible messages first
                 try await indexChunk(visiblePriority)
 
+                if incremental, let reader {
+                    // Revalidate missing IDs against Mail before touching files that may have been deleted.
+                    let retry = Array(next.missing.prefix(32))
+                    next.missing.removeFirst(retry.count)
+                    let arrivals = try reader.fetchIndexableMessages(afterRowID: next.newest, limit: pageSize)
+                    try await indexChunk(arrivals)
+                    if let latest = arrivals.last { next.newest = latest.id }
+                    try await indexChunk(reader.fetchIndexableMessages(matching: retry))
+                    let history = try reader.fetchIndexableMessages(beforeRowID: next.historyBefore, limit: pageSize)
+                    try await indexChunk(history)
+                    next.historyBefore = history.count == pageSize ? history.last?.id : nil
+                }
+
                 // 3. Page through historical emails using O(log N) ROWID keyset pagination, saving resume progress per page
                 if shouldRunFullSweep, let reader {
-                    let pageSize = 200
                     var cursorRowID: Int64? = initialCursor
                     while !Task.isCancelled {
                         let page = try reader.fetchIndexableMessages(beforeRowID: cursorRowID, limit: pageSize)
@@ -288,8 +374,12 @@ final class BodyIndexCoordinator: ObservableObject {
                         try await indexChunk(page)
                         if Task.isCancelled { break }
                         if let lastID = page.last?.id {
+                            if cursorRowID == nil { next.newest = page[0].id }
                             cursorRowID = lastID
+                            let checkpoint = next
                             await MainActor.run { [weak self] in
+                                guard !Task.isCancelled else { return }
+                                self?.progress = checkpoint
                                 self?.resumeCursorRowID = lastID
                             }
                         }
@@ -302,6 +392,7 @@ final class BodyIndexCoordinator: ObservableObject {
                         let total = anyChanges ? await ftsIndex.totalIndexedCount() : nil
                         await ftsIndex.releaseMemory()
                         await MainActor.run { [weak self] in
+                            guard !Task.isCancelled else { return }
                             self?.hasCompletedFullSweep = true
                             self?.resumeCursorRowID = nil
                             self?.errorMessage = nil
@@ -310,8 +401,14 @@ final class BodyIndexCoordinator: ObservableObject {
                             }
                         }
                     }
-                } else if anyChanges {
-                    await ftsIndex.releaseMemory()
+                } else {
+                    if anyChanges { await ftsIndex.releaseMemory() }
+                    let checkpoint = next
+                    await MainActor.run { [weak self] in
+                        guard !Task.isCancelled else { return }
+                        self?.progress = checkpoint
+                        if incremental { self?.errorMessage = nil }
+                    }
                 }
             } catch is CancellationError {
                 return
