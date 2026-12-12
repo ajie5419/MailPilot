@@ -163,13 +163,27 @@ public actor BodySearchIndex {
         return false
     }
 
-    public func indexedRowIDs(in candidates: [Int64]) -> Set<Int64> {
-        Set(indexedVersions(in: candidates).keys)
+    private func checkRead(_ code: Int32, db: OpaquePointer) throws {
+        guard code == SQLITE_OK else {
+            throw BodySearchIndexError.sqliteError(operation: "读取索引进度", code: code, message: sqliteErrorMessage(db))
+        }
+    }
+
+    private func nextRow(_ stmt: OpaquePointer?, db: OpaquePointer) throws -> Bool {
+        let code = sqlite3_step(stmt)
+        if code == SQLITE_ROW { return true }
+        if code != SQLITE_DONE { try checkRead(code, db: db) }
+        return false
+    }
+
+    public func indexedRowIDs(in candidates: [Int64]) throws -> Set<Int64> {
+        Set(try indexedVersions(in: candidates).keys)
     }
 
     /// Returns stored `file_mtime` timestamps for candidate `row_id`s so changed `.emlx` files are re-indexed automatically.
-    public func indexedVersions(in candidates: [Int64]) -> [Int64: Double] {
-        guard !candidates.isEmpty, let db = try? ensureOpen() else { return [:] }
+    public func indexedVersions(in candidates: [Int64]) throws -> [Int64: Double] {
+        guard !candidates.isEmpty else { return [:] }
+        let db = try ensureOpen()
         var found: [Int64: Double] = [:]
         let chunkSize = 400
         var start = 0
@@ -179,27 +193,28 @@ public actor BodySearchIndex {
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
             let sql = "SELECT row_id, file_mtime FROM indexed_rows WHERE row_id IN (\(placeholders));"
             var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            try checkRead(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), db: db)
+            do {
+                defer { sqlite3_finalize(stmt) }
                 for (idx, id) in chunk.enumerated() {
-                    sqlite3_bind_int64(stmt, Int32(idx + 1), id)
+                    try checkRead(sqlite3_bind_int64(stmt, Int32(idx + 1), id), db: db)
                 }
-                while sqlite3_step(stmt) == SQLITE_ROW {
+                while try nextRow(stmt, db: db) {
                     found[sqlite3_column_int64(stmt, 0)] = sqlite3_column_double(stmt, 1)
                 }
-                sqlite3_finalize(stmt)
             }
             start = end
         }
         return found
     }
 
-    public func allIndexedRowIDs() -> [Int64] {
-        guard let db = try? ensureOpen() else { return [] }
+    public func allIndexedRowIDs() throws -> [Int64] {
+        let db = try ensureOpen()
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT row_id FROM indexed_rows;", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        try checkRead(sqlite3_prepare_v2(db, "SELECT row_id FROM indexed_rows;", -1, &stmt, nil), db: db)
         defer { sqlite3_finalize(stmt) }
         var ids: [Int64] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try nextRow(stmt, db: db) {
             ids.append(sqlite3_column_int64(stmt, 0))
         }
         return ids
