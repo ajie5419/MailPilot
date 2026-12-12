@@ -28,6 +28,26 @@ struct StandaloneTestRunner {
         let files = try parts.map { try AttachmentStore.materialize($0, messageID: 42, root: root) }
         assertTrue(files[0] != files[1], "same filename has independent storage")
         assertEqual(try files.map { try Data(contentsOf: $0) }, [Data([1]), Data([2])], "both contents retained")
+        let destination = root.appendingPathComponent("saved.pdf")
+        try AttachmentStore.saveCopy(from: files[0], to: destination)
+        try AttachmentStore.saveCopy(from: destination, to: destination)
+        assertEqual(try Data(contentsOf: destination), Data([1]), "same path remains intact")
+        do {
+            try AttachmentStore.saveCopy(from: root.appendingPathComponent("missing"), to: destination)
+            assertTrue(false, "missing source must fail")
+        } catch {}
+        assertEqual(try Data(contentsOf: destination), Data([1]), "failed copy preserves original")
+        try AttachmentStore.saveCopy(from: files[1], to: destination)
+        assertEqual(try Data(contentsOf: destination), Data([2]), "overwrite publishes complete copy")
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        do {
+            try AttachmentStore.saveCopy(from: files[0], to: folder)
+            assertTrue(false, "cannot replace a directory")
+        } catch {}
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        assertTrue(remaining.contains("folder") && !remaining.contains(where: { $0.hasPrefix(".mailpilot-") }),
+                   "failed rename preserves directory and cleans staging")
         let copy = MailAttachment(filename: "invoice.pdf", mimeType: "application/pdf", sizeBytes: 1, localFileURL: files[0])
         assertEqual(EmlxParser.mergeAttachments(external: [copy], inline: parts), [copy, parts[1]], "only identical copy merged")
 

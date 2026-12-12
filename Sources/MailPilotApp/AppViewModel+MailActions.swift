@@ -455,10 +455,7 @@ extension AppViewModel {
         panel.nameFieldStringValue = attachment.filename
         if panel.runModal() == .OK, let dest = panel.url {
             do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.copyItem(at: sourceURL, to: dest)
+                try AttachmentStore.saveCopy(from: sourceURL, to: dest)
                 showToast("已保存附件到 \(dest.lastPathComponent)")
             } catch {
                 showToast("保存失败：\(error.localizedDescription)")
