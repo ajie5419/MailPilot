@@ -354,34 +354,33 @@ extension AppViewModel {
 
         Task { [weak self] in
             guard let self else { return }
-            var succeededIDs: [Int64] = []
+            var receipts: [MailAppleScriptBridge.MoveReceipt] = []
             var firstError: Error?
             var failed = 0
             for id in ids {
                 do {
-                    if isDelete {
-                        try await MailAppleScriptBridge.deleteMessage(rowID: id)
-                    } else {
-                        try await MailAppleScriptBridge.archiveMessage(rowID: id)
-                    }
-                    succeededIDs.append(id)
+                    let receipt = try await MailAppleScriptBridge.moveForUndo(rowID: id, isDelete: isDelete)
+                    receipts.append(receipt)
                 } catch {
                     failed += 1
                     if firstError == nil { firstError = error }
                 }
             }
+            let succeededIDs = receipts.map(\.rowID)
             if isDelete && !succeededIDs.isEmpty {
                 await self.bodyIndex.deleteRowIDs(succeededIDs)
             }
-            if failed == 0 {
+            if !receipts.isEmpty {
                 let title: String
-                if isBatch {
+                if failed > 0 {
+                    title = "已处理 \(receipts.count) 封，\(failed) 封失败"
+                } else if isBatch {
                     title = isDelete ? "已批量删除 \(ids.count) 封邮件" : "已批量归档 \(ids.count) 封邮件"
                 } else {
                     title = isDelete ? "已移入废纸篓" : "已归档"
                 }
                 self.showToast(title, actionTitle: "撤销", duration: 5.0) { [weak self] in
-                    self?.undoMoveToInbox(rowIDs: succeededIDs)
+                    self?.undoMoves(receipts, wasDelete: isDelete)
                 }
             } else if isBatch {
                 let verb = isDelete ? "批量删除" : "批量归档"
@@ -401,24 +400,20 @@ extension AppViewModel {
         }
     }
 
-    func undoMoveToInbox(rowIDs: [Int64]) {
-        guard !rowIDs.isEmpty else { return }
-        showToast("正在撤销并移回收件箱…")
+    private func undoMoves(_ receipts: [MailAppleScriptBridge.MoveReceipt], wasDelete: Bool) {
+        showToast("正在移回原文件夹…")
         Task { [weak self] in
             guard let self else { return }
             var failed = 0
-            for id in rowIDs {
+            for receipt in receipts {
                 do {
-                    try await MailAppleScriptBridge.moveMessageToInbox(rowID: id)
+                    try await MailAppleScriptBridge.restoreMessage(receipt)
+                    if wasDelete { self.bodyIndex.restoreRowID(receipt.rowID) }
                 } catch {
                     failed += 1
                 }
             }
-            if failed == 0 {
-                self.showToast("已撤销，邮件已移回收件箱")
-            } else {
-                self.showToast("部分撤销失败（\(failed) 封）")
-            }
+            self.showToast(failed == 0 ? "已撤销，邮件已移回原文件夹" : "有 \(failed) 封邮件无法移回原文件夹")
             try? await Task.sleep(for: .milliseconds(450))
             self.refreshNow()
         }
@@ -427,22 +422,8 @@ extension AppViewModel {
     // MARK: - Attachment Actions
 
     func materializeAttachmentURL(_ attachment: MailAttachment) -> URL? {
-        if let local = attachment.localFileURL, FileManager.default.fileExists(atPath: local.path) {
-            return local
-        }
-        guard let data = EmlxParser.decodeAttachmentData(attachment) else { return nil }
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let folder = caches
-            .appendingPathComponent("MailPilot/Attachments", isDirectory: true)
-            .appendingPathComponent("\(selectedMessageID ?? 0)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-
-        let safeName = attachment.filename.replacingOccurrences(of: "/", with: "_")
-        let targetURL = folder.appendingPathComponent(safeName)
         do {
-            try data.write(to: targetURL, options: .atomic)
-            return targetURL
+            return try AttachmentStore.materialize(attachment, messageID: selectedMessageID ?? 0)
         } catch {
             showToast("导出附件失败：\(error.localizedDescription)")
             return nil

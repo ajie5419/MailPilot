@@ -62,11 +62,7 @@ public actor EmlxParser {
             var parsed = Self.parseEmlxData(data, sourcePath: filePath, sourceModifiedAt: mtimeDate)
             let externalAttachments = Self.scanExternalAttachments(for: rowID, nearEmlxURL: fileURL)
             if !externalAttachments.isEmpty {
-                var merged = externalAttachments
-                let existingNames = Set(externalAttachments.map { $0.filename.lowercased() })
-                for inlineAtt in parsed.attachments where !existingNames.contains(inlineAtt.filename.lowercased()) {
-                    merged.append(inlineAtt)
-                }
+                let merged = Self.mergeAttachments(external: externalAttachments, inline: parsed.attachments)
                 parsed = ParsedMailBody(
                     plainText: parsed.plainText,
                     rawHTML: parsed.rawHTML,
@@ -128,6 +124,26 @@ public actor EmlxParser {
             }
             return .parsed(plainText: plainText, attachmentNames: mergedNames, fileMTime: mtime)
         }
+    }
+
+    // Mail may store an external copy of a MIME part. Match copies one-to-one,
+    // never discarding a different attachment just because its name is identical.
+    static func mergeAttachments(external: [MailAttachment], inline: [MailAttachment]) -> [MailAttachment] {
+        var unmatched = external
+        var merged = external
+        for part in inline {
+            let candidates = unmatched.indices.filter { unmatched[$0].filename == part.filename }
+            if !candidates.isEmpty, let bytes = decodeAttachmentData(part),
+               let index = candidates.first(where: { i in
+                   guard unmatched[i].sizeBytes == bytes.count, let url = unmatched[i].localFileURL else { return false }
+                   return (try? Data(contentsOf: url, options: .mappedIfSafe)) == bytes
+               }) {
+                unmatched.remove(at: index)
+            } else {
+                merged.append(part)
+            }
+        }
+        return merged
     }
 
     /// Lazily decodes a MIME attachment's exact byte range from its `.emlx` file only when the user opens or saves it.

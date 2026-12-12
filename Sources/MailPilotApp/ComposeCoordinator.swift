@@ -32,7 +32,7 @@ final class ComposeCoordinator: ObservableObject {
     private let aiService = AIService()
     private var polishTask: Task<Void, Never>?
     private var attachmentTasks: [UUID: Task<Void, Never>] = [:]
-    private var forwardImportTask: Task<Void, Never>?
+    private var forwardSources: [UUID: (MailAttachment, Int64)] = [:]
     private var contactSearchTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
 
@@ -213,33 +213,32 @@ final class ComposeCoordinator: ObservableObject {
             warning: warning
         )
 
-        // Automatically import original email attachments into the forward draft.
-        if !originalAttachments.isEmpty, let materialize = onMaterializeAttachment {
-            showBanner(.progress(nil), "正在带入原邮件的 \(originalAttachments.count) 个附件…")
-            forwardImportTask = Task { [weak self] in
-                var urls: [URL] = []
-                var failedNames: [String] = []
-                for att in originalAttachments {
-                    if Task.isCancelled { return }
-                    if let url = await materialize(att, target.id) {
-                        urls.append(url)
-                    } else {
-                        failedNames.append(att.filename)
-                    }
-                }
-                guard !Task.isCancelled, let self, self.draft.id == draftID else { return }
-                if !urls.isEmpty {
-                    self.addAttachments(urls)
-                } else if !failedNames.isEmpty {
-                    self.showBanner(
-                        .warning,
-                        "原邮件附件未能自动导入（\(failedNames.count) 个）",
-                        detail: "原附件可能尚未缓存到本地：\(failedNames.prefix(2).joined(separator: "、"))"
-                    )
-                }
+        // Register every item synchronously so neither send nor save can race the import.
+        let items = originalAttachments.map { attachment in
+            let item = ComposeAttachmentItem(
+                url: AttachmentStore.destination(for: attachment, messageID: target.id),
+                filename: attachment.filename
+            )
+            forwardSources[item.id] = (attachment, target.id)
+            return item
+        }
+        guard !items.isEmpty else { return }
+        draft.attachments.append(contentsOf: items)
+        let batchIDs = items.map(\.id)
+        updateBatchPreparationBanner(batchIDs: batchIDs)
+        // Keep large MIME decodes sequential to bound peak memory.
+        let task = Task { [weak self] in
+            for item in items {
+                guard let self, !Task.isCancelled, self.draft.id == draftID else { return }
+                guard self.forwardSources[item.id] != nil else { continue }
+                await self.prepareSingleAttachment(itemID: item.id, url: item.url, draftID: draftID,
+                                                   batchIDs: batchIDs, skippedDuplicatesCount: 0)
             }
         }
+        forwardImportTask = task
     }
+
+    private var forwardImportTask: Task<Void, Never>?
 
     // MARK: - Sender & Signature Switching
 
@@ -479,6 +478,7 @@ final class ComposeCoordinator: ObservableObject {
         guard !draft.isSending else { return }
         attachmentTasks[id]?.cancel()
         attachmentTasks[id] = nil
+        forwardSources[id] = nil
         draft.attachments.removeAll { $0.id == id }
 
         if !draft.isPreparingAttachments && draft.failedAttachmentsCount == 0 {
@@ -506,10 +506,21 @@ final class ComposeCoordinator: ObservableObject {
             }
         }
 
+        if let (source, messageID) = forwardSources[itemID] {
+            let imported = await onMaterializeAttachment?(source, messageID)
+            guard !Task.isCancelled, draft.id == draftID,
+                  let idx = draft.attachments.firstIndex(where: { $0.id == itemID }) else { return }
+            guard imported == url else {
+                draft.attachments[idx].status = .failed(reason: "无法导入原附件，请重试或移除")
+                updateBatchPreparationBanner(batchIDs: batchIDs)
+                return
+            }
+        }
         let outcome = await Self.verifyAndReadAttachment(url: url) { [weak self] progress, detail in
             Task { @MainActor [weak self] in
                 guard let self, self.draft.id == draftID,
                       let idx = self.draft.attachments.firstIndex(where: { $0.id == itemID }) else { return }
+                guard self.draft.attachments[idx].status.isPreparing else { return }
                 self.draft.attachments[idx].status = .preparing(progress: progress, detail: detail)
                 self.updateBatchPreparationBanner(batchIDs: batchIDs)
             }
@@ -540,6 +551,10 @@ final class ComposeCoordinator: ObservableObject {
         let batchItems = draft.attachments.filter { batchIDs.contains($0.id) }
         guard !batchItems.isEmpty else { return }
 
+        if !batchItems.contains(where: { $0.status.isPreparing }) {
+            finalizeBatchPreparationBanner(batchItems: batchItems, skippedDuplicatesCount: 0)
+            return
+        }
         var progressSum: Double = 0
         var activeName: String?
         for item in batchItems {
@@ -951,6 +966,7 @@ final class ComposeCoordinator: ObservableObject {
         polishTask = nil
         forwardImportTask?.cancel()
         forwardImportTask = nil
+        forwardSources.removeAll()
         contactSearchTask?.cancel()
         contactSearchTask = nil
         cancelAllAttachmentTasks()

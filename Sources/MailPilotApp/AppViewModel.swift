@@ -611,24 +611,7 @@ final class AppViewModel: ObservableObject {
         }
         compose.onMaterializeAttachment = { attachment, messageID in
             await Task.detached(priority: .userInitiated) {
-                if let local = attachment.localFileURL, FileManager.default.fileExists(atPath: local.path) {
-                    return local
-                }
-                guard let data = EmlxParser.decodeAttachmentData(attachment) else { return nil }
-                let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                    ?? FileManager.default.temporaryDirectory
-                let folder = caches
-                    .appendingPathComponent("MailPilot/Attachments", isDirectory: true)
-                    .appendingPathComponent("\(messageID)", isDirectory: true)
-                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let safeName = attachment.filename.replacingOccurrences(of: "/", with: "_")
-                let targetURL = folder.appendingPathComponent(safeName)
-                do {
-                    try data.write(to: targetURL, options: .atomic)
-                    return targetURL
-                } catch {
-                    return nil
-                }
+                try? AttachmentStore.materialize(attachment, messageID: messageID)
             }.value
         }
         compose.onShowToast = { [weak self] msg in
@@ -679,10 +662,18 @@ final class AppViewModel: ObservableObject {
 
     func openComposeForward(for message: MailMessageSummary? = nil) {
         guard let target = message ?? selectedMessage else { return }
-        let isLoadedForTarget = (target.id == selectedBodyMessageID && !isLoadingBody)
-        let verifiedBody = isLoadedForTarget ? selectedBody?.plainText : nil
-        let originalAttachments = isLoadedForTarget ? (selectedBody?.attachments ?? []) : []
-        compose.openForward(for: target, verifiedBody: verifiedBody, originalAttachments: originalAttachments)
+        if target.id == selectedBodyMessageID, let body = currentLoadedBody, body.loadStatus == .ready {
+            compose.openForward(for: target, verifiedBody: body.plainText, originalAttachments: body.attachments)
+            return
+        }
+        guard let parser = emlxParser else { showToast("邮件尚未加载，无法转发"); return }
+        let draftID = compose.draft.id
+        Task { [weak self] in
+            let body = await parser.loadBody(for: target.id)
+            guard let self, self.compose.draft.id == draftID, !self.compose.isPresented else { return }
+            guard body.loadStatus == .ready else { self.showToast("无法读取原邮件，请下载后重试"); return }
+            self.compose.openForward(for: target, verifiedBody: body.plainText, originalAttachments: body.attachments)
+        }
     }
 
     func generateUnreadBriefing() {

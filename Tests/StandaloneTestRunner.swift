@@ -17,7 +17,55 @@ private func assertTrue(_ condition: Bool, _ label: String) {
 
 @main
 struct StandaloneTestRunner {
+    @MainActor
+    static func testForwardAndUndo() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parts = [1, 2].map { value in
+            MailAttachment(id: "inline-\(value)", filename: "invoice.pdf", mimeType: "application/pdf",
+                           sizeBytes: 1, inlineData: Data([UInt8(value)]))
+        }
+        let files = try parts.map { try AttachmentStore.materialize($0, messageID: 42, root: root) }
+        assertTrue(files[0] != files[1], "same filename has independent storage")
+        assertEqual(try files.map { try Data(contentsOf: $0) }, [Data([1]), Data([2])], "both contents retained")
+        let copy = MailAttachment(filename: "invoice.pdf", mimeType: "application/pdf", sizeBytes: 1, localFileURL: files[0])
+        assertEqual(EmlxParser.mergeAttachments(external: [copy], inline: parts), [copy, parts[1]], "only identical copy merged")
+
+        let target = MailMessageSummary(id: 42, messageIDHeader: nil, subject: "test", senderAddress: "",
+            senderName: "", dateReceived: Date(), isRead: true, isFlagged: false, mailboxID: 1, mailboxName: "Work")
+        let compose = ComposeCoordinator()
+        compose.onMaterializeAttachment = { attachment, _ in attachment.localFileURL }
+        compose.openForward(for: target, verifiedBody: "test", originalAttachments: [copy, parts[1]])
+        assertTrue(compose.draft.isPreparingAttachments, "forward blocks immediately")
+        compose.saveDraft()
+        assertTrue(!compose.draft.isSending, "cannot save before import")
+        for _ in 0..<200 where compose.draft.isPreparingAttachments {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        assertEqual(compose.draft.readyAttachmentsCount, 1, "successful attachment retained")
+        assertEqual(compose.draft.failedAttachmentsCount, 1, "partial failure stays visible")
+        compose.draft.toText = "test@example.invalid"
+        compose.sendMail()
+        assertTrue(!compose.draft.isSending, "failed import blocks sending")
+        compose.removeAttachment(compose.draft.attachments[1].id)
+        assertEqual(compose.draft.failedAttachmentsCount, 0, "explicit removal clears failure")
+        compose.forceClose()
+
+        let receipt = try MailAppleScriptBridge.MoveReceipt(rowID: 42,
+            output: ["OK", "account-A", "Work", "Project \"A\"", "END"].joined(separator: "\u{1F}"))
+        assertEqual(receipt.path, ["Work", "Project \"A\""], "nested mailbox path retained")
+        assertEqual(receipt.accountID, "account-A", "restore scoped to original account")
+        for source in [MailAppleScriptBridge.moveScript(rowID: 42, isDelete: true),
+                       MailAppleScriptBridge.moveScript(rowID: 42, isDelete: false),
+                       MailAppleScriptBridge.restoreScript(receipt)] {
+            var error: NSDictionary?
+            let compiled = NSAppleScript(source: source)?.compileAndReturnError(&error)
+            assertTrue(compiled == true, "compile Mail automation without executing: \(String(describing: error))")
+        }
+    }
+
     static func main() async throws {
+        try await testForwardAndUndo()
         // 1. Plain text .emlx + English OTP extraction
         let rfc822 = """
         From: GitHub <noreply@github.com>
