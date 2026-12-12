@@ -1260,6 +1260,12 @@ struct StandaloneTestRunner {
         assertEqual(EmlxParser.extractVerificationCode(from: "842916 是您的登录验证码，请勿泄露"), "842916", "Chinese code-before-keyword")
         assertEqual(EmlxParser.extractVerificationCode(from: "登录提醒842916是您的登录验证码"), "842916", "Chinese code-before-keyword without space before digits")
         assertEqual(EmlxParser.extractVerificationCode(from: "Your GitHub verification code: 709412"), "709412", "English keyword-before-code")
+        let prompt = "Please enter the code to verify your account."
+        assertEqual(EmlxParser.extractVerificationCode(from: prompt + "\n012345\nNever share your verification code."), "012345", "Standalone account code before disclaimer")
+        assertEqual(EmlxParser.extractVerificationCode(from: "Enter this code to verify your email address:\r\n\r\n  765432  \r\n"), "765432", "Email verification with blank line")
+        assertEqual(EmlxParser.extractVerificationCode(from: prompt + "\nOrder number\n123456"), nil, "No unrelated intervening text")
+        assertEqual(EmlxParser.extractVerificationCode(from: prompt + "\n123456-789"), nil, "Reject partial identifier")
+        assertEqual(EmlxParser.extractVerificationCode(from: "Order number\n123456\nNever share your verification code."), nil, "Footer alone does not identify a code")
         assertEqual(EmlxParser.extractVerificationCode(from: "492817 is your OpenAI verification code."), "492817", "English code-before-keyword")
         assertEqual(EmlxParser.extractVerificationCode(from: "492817 is your Microsoft Entra ID verification code."), "492817", "English code-before-keyword with 3-word brand")
         assertEqual(EmlxParser.extractVerificationCode(from: "19.2026 is your order code."), nil, "Rejects decimal/order code false positive")

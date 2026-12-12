@@ -2,6 +2,11 @@
 
 All notable changes to MailPilot are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- 修复英文账号或邮箱验证提示后单独一行的数字验证码未被识别、刘海提醒漏弹的问题。
+
 ## [0.5.1] - 2026-11-25
 
 ### Fixed
