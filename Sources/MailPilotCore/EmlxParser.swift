@@ -378,6 +378,8 @@ public actor EmlxParser {
         }
     }()
     private static let verificationCodeRegexes: [NSRegularExpression] = [
+        // Require an explicit verification prompt and a standalone code, not a number near footer text.
+        #"(?i)\benter (?:the|this) code to verify your (?:account|email(?: address)?)\b[.:]?\h{0,32}(?:\R\h{0,32}){1,3}([0-9]{4,8})\h{0,32}(?=\R|\z)"#,
         #"(?:验证码|校验码|动态码|安全码|登录码)[^\dA-Za-z]{0,12}(\d{4,8})\b"#,
         #"(?i)(?:verification code|security code|sign-in code|login code|one-time password|OTP|passcode)[^\d]{0,20}(\d{4,8})\b"#,
         #"(?i)\bcode\s*(?:is|:)\s*(\d{4,8})\b"#,
