@@ -24,6 +24,7 @@ TEST_SOURCES=(
   Sources/MailPilotApp/AIResultCache.swift
   Sources/MailPilotApp/AIContentProcessor.swift
   Sources/MailPilotApp/DefaultsStore.swift
+  Sources/MailPilotApp/PerformanceSpan.swift
   Sources/MailPilotApp/AIAssistantController.swift
   Sources/MailPilotApp/MessageSnippetStore.swift
   Sources/MailPilotApp/MailListQuery.swift
