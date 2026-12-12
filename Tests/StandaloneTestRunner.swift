@@ -398,6 +398,18 @@ struct StandaloneTestRunner {
         try await ftsUpd.deleteRowIDs([1])
         assertEqual(await ftsUpd.searchRowIDs(query: "newuniquetoken"), [], "FTS5 removes token after delete")
 
+        do {
+            try await ftsUpd.upsertBatch([(rowID: 2, subject: "100%", sender: "a", body: "cache_token")])
+            assertEqual(await ftsUpd.searchRowIDs(query: "cache"), [2], "cache initial result")
+            try await ftsUpd.upsertBatch([(rowID: 3, subject: "100", sender: "b", body: "cache token")])
+            assertEqual(await ftsUpd.searchRowIDs(query: "cache"), [3, 2], "invalidate cached hits after insert")
+            assertEqual(await ftsUpd.searchRowIDs(query: "cache", limit: 1), [3], "cached hits respect limit")
+            assertEqual(await ftsUpd.searchRowIDs(query: "%"), [2], "literal percent in short body search")
+            assertEqual(await ftsUpd.searchRowIDs(query: "_"), [2], "literal underscore in short body search")
+            try await ftsUpd.clearAll()
+            assertEqual(await ftsUpd.searchRowIDs(query: "_"), [], "invalidate cached hits after clear")
+        }
+
         // 20. Gmail multi-label body search hydration via SQL (F08)
         let gmailHydrated = try labelReader.fetchMessages(byRowIDs: [100], onlyInbox: true)
         assertEqual(gmailHydrated.map(\.id), [100], "fetchMessages(byRowIDs:onlyInbox:) keeps Gmail label-linked inbox mail")
@@ -470,6 +482,14 @@ struct StandaloneTestRunner {
         let bigReader = EnvelopeIndexReader(mailVersionURL: bigEnvURL.deletingLastPathComponent(), databaseURL: bigEnvURL)
         let inboxOnlyHits = try bigReader.fetchMessages(byRowIDs: allNeedleHits, onlyInbox: true)
         assertEqual(inboxOnlyHits.count, 101, "all 101 inbox hits returned even behind 2,200 archive hits")
+        do {
+            let scoped = try bigReader.fetchMessagePage(onlyInbox: true, searchQuery: "sharedneedle",
+                bodyHitIDs: allNeedleHits, limit: 100)
+            assertEqual(scoped.messages.count, 100, "mailbox filter applied before body hit limit")
+            let remaining = try bigReader.fetchMessagePage(onlyInbox: true, searchQuery: "sharedneedle",
+                bodyHitIDs: allNeedleHits, limit: 100, after: scoped.nextCursor)
+            assertEqual(remaining.messages.map(\.id), [1], "last inbox hit behind archive matches")
+        }
         let tailHits = await bigFTS.searchRowIDs(query: "TAILMARKER_99999")
         assertEqual(tailHits, [101], "long email tail beyond 32,000 chars is searchable")
         let versions = try await bigFTS.indexedVersions(in: [101])
@@ -531,6 +551,51 @@ struct StandaloneTestRunner {
         assertEqual(mergedPage1.messages.count, 200, "merged search page 1 stays capped at 200")
         assertEqual(mergedPage1.messages.first?.id, 9001, "newest body-only hit ranks first in merged search page 1")
         assertTrue(mergedPage1.hasMore, "merged search page 1 reports hasMore = true")
+
+        do {
+            let sparse = try pagedReader.fetchMessagePage(onlyInbox: true, onlyWithAttachments: true,
+                fallbackAttachmentRowIDs: [3, 5, 7], limit: 2)
+            assertEqual(sparse.messages.map(\.id), [7, 5], "attachment fallback reaches beyond 1,500 candidates")
+            let tail = try pagedReader.fetchMessagePage(onlyInbox: true, onlyWithAttachments: true,
+                fallbackAttachmentRowIDs: [3, 5, 7], limit: 2, after: sparse.nextCursor)
+            assertEqual(tail.messages.map(\.id), [3], "attachment cursor returns final match")
+            assertTrue(!tail.hasMore, "attachment tail is complete")
+            let tagged = try pagedReader.fetchMessagePage(limit: 2, predicate: { $0.id % 600 == 0 })
+            assertEqual(tagged.messages.map(\.id), [1800, 1200], "sparse tag fills page")
+            assertTrue(tagged.hasMore, "sparse tag lookahead")
+            var writer: OpaquePointer?
+            assertEqual(sqlite3_open(pagedEnvURL.path, &writer), SQLITE_OK, "open page mutation fixture")
+            defer { sqlite3_close(writer) }
+            let mutation = """
+            UPDATE messages SET date_received=1700000500 WHERE ROWID BETWEEN 450 AND 550;
+            UPDATE messages SET date_received=NULL WHERE ROWID <= 4;
+            UPDATE subjects SET subject='100%_done' WHERE ROWID=2;
+            """
+            assertEqual(sqlite3_exec(writer, mutation, nil, nil, nil), SQLITE_OK, "seed tied and missing dates")
+            assertEqual(try pagedReader.fetchMessagePage(searchQuery: "_", limit: 10).messages.map(\.id), [9001], "literal underscore")
+            var page = try pagedReader.fetchMessagePage(searchQuery: "Quarterly", bodyHitIDs: [9001, 500], limit: 37)
+            var ids = page.messages.map(\.id)
+            assertEqual(sqlite3_exec(writer, "INSERT INTO messages VALUES (9999,9999,1,1,1800000000,0,0,0,1);", nil, nil, nil), SQLITE_OK, "insert new mail between pages")
+            while page.hasMore {
+                guard let cursor = page.nextCursor, ids.count <= 2101 else { fatalError("non-advancing cursor") }
+                page = try pagedReader.fetchMessagePage(searchQuery: "Quarterly", bodyHitIDs: [9001, 500], limit: 37, after: cursor)
+                ids.append(contentsOf: page.messages.map(\.id))
+            }
+            assertEqual(ids, [9001] + (1...2100).reversed().map { Int64($0) }, "stable mixed search pagination across insert and ties")
+            let cancelled = Task.detached {
+                try pagedReader.fetchMessagePage(limit: 20, predicate: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return true
+                })
+            }
+            do {
+                _ = try await cancelled.value
+                fatalError("cancelled query returned a page")
+            } catch is CancellationError { }
+            let nullPage = try pagedReader.fetchMessagePage(limit: 2, predicate: { $0.id <= 4 })
+            let nullTail = try pagedReader.fetchMessagePage(limit: 2, after: nullPage.nextCursor)
+            assertEqual(nullTail.messages.map(\.id), [2, 1], "resume inside NULL timestamp group")
+        }
 
         // 29. Low-memory indexing path: checks mtime before reading and skips unchanged .emlx
         let idxMailRoot = FileManager.default.temporaryDirectory

@@ -1,6 +1,13 @@
 import Foundation
 import SQLite3
 
+func literalContainsPattern(_ input: String) -> String {
+    let escaped = input.replacingOccurrences(of: "!", with: "!!")
+        .replacingOccurrences(of: "%", with: "!%")
+        .replacingOccurrences(of: "_", with: "!_")
+    return "%\(escaped)%"
+}
+
 public enum BodySearchIndexError: LocalizedError, Sendable, Equatable {
     case openFailed(code: Int32, message: String)
     case sqliteError(operation: String, code: Int32, message: String)
@@ -391,63 +398,42 @@ public actor BodySearchIndex {
         }
     }
 
-    /// Searches indexed bodies using FTS5 trigram index first (fast for 3+ char English & Chinese substrings),
-    /// with LIKE fallback for 1–2 character queries.
-    /// Pass `limit = nil` to return ALL matching `row_id`s (ordered newest-first) so downstream mailbox/label
-    /// filtering never loses inbox hits behind non-inbox matches.
+    // Keep one complete result only. Every committed local index mutation changes
+    // total_changes, so pagination never reuses the hits of an older index state.
+    private var lastSearch: (query: String, changes: Int64, ids: [Int64])?
+
     public func searchRowIDs(query: String, limit: Int? = nil) -> [Int64] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let db = try? ensureOpen() else { return [] }
-
-        var matched: [Int64] = []
-        var seen: Set<Int64> = []
-        let limitClause = limit != nil ? " LIMIT ?" : ""
-
-        // 1. FTS5 trigram MATCH (requires >= 3 characters to match trigram tokens)
-        if trimmed.count >= 3 {
-            let escapedFTS = trimmed.replacingOccurrences(of: "\"", with: "\"\"")
-            let ftsQuery = "\"\(escapedFTS)\""
-            let ftsSQL = "SELECT rowid FROM mail_fts WHERE mail_fts MATCH ? ORDER BY rowid DESC\(limitClause);"
-            var ftsStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, ftsSQL, -1, &ftsStmt, nil) == SQLITE_OK {
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                sqlite3_bind_text(ftsStmt, 1, ftsQuery, -1, transient)
-                if let limit {
-                    sqlite3_bind_int(ftsStmt, 2, Int32(limit))
-                }
-                while sqlite3_step(ftsStmt) == SQLITE_ROW {
-                    let id = sqlite3_column_int64(ftsStmt, 0)
-                    if seen.insert(id).inserted {
-                        matched.append(id)
-                    }
-                }
-                sqlite3_finalize(ftsStmt)
+        guard !Task.isCancelled, !trimmed.isEmpty, let db = try? ensureOpen() else { return [] }
+        let changes = sqlite3_total_changes64(db)
+        if let cached = lastSearch, cached.query == trimmed, cached.changes == changes {
+            return limit.map { Array(cached.ids.prefix(max(0, $0))) } ?? cached.ids
+        }
+        sqlite3_progress_handler(db, 2000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        let useFTS = trimmed.count >= 3
+        let source = useFTS
+            ? "SELECT rowid FROM mail_fts WHERE mail_fts MATCH ?1 ORDER BY rowid DESC"
+            : "SELECT row_id FROM indexed_rows WHERE body LIKE ?1 ESCAPE '!' OR subject LIKE ?1 ESCAPE '!' OR sender LIKE ?1 ESCAPE '!' ORDER BY row_id DESC"
+        let sql = source + (limit == nil ? "" : " LIMIT ?2")
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        let pattern = useFTS ? "\"" + trimmed.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : literalContainsPattern(trimmed)
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, pattern, -1, transient) == SQLITE_OK else { return [] }
+        if let limit { sqlite3_bind_int64(stmt, 2, Int64(max(0, limit))) }
+        var ids: [Int64] = []
+        while !Task.isCancelled {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW: ids.append(sqlite3_column_int64(stmt, 0))
+            case SQLITE_DONE:
+                if limit == nil { lastSearch = (trimmed, changes, ids) }
+                return ids
+            default: return []
             }
         }
-
-        // 2. Short-query fallback (< 3 chars) or backfill when trigram returns empty
-        if trimmed.count < 3 || matched.isEmpty {
-            let likeSQL = "SELECT row_id FROM indexed_rows WHERE body LIKE ? OR subject LIKE ? OR sender LIKE ? ORDER BY row_id DESC\(limitClause);"
-            var likeStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, likeSQL, -1, &likeStmt, nil) == SQLITE_OK {
-                let pattern = "%\(trimmed)%"
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                sqlite3_bind_text(likeStmt, 1, pattern, -1, transient)
-                sqlite3_bind_text(likeStmt, 2, pattern, -1, transient)
-                sqlite3_bind_text(likeStmt, 3, pattern, -1, transient)
-                if let limit {
-                    sqlite3_bind_int(likeStmt, 4, Int32(limit))
-                }
-                while sqlite3_step(likeStmt) == SQLITE_ROW {
-                    let id = sqlite3_column_int64(likeStmt, 0)
-                    if seen.insert(id).inserted {
-                        matched.append(id)
-                    }
-                }
-                sqlite3_finalize(likeStmt)
-            }
-        }
-        return matched
+        return []
     }
 
     public func totalIndexedCount() -> Int {

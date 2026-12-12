@@ -15,11 +15,19 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         public let labelsChecksum: Int64
     }
 
+    public struct PageCursor: Sendable {
+        fileprivate let timestamp: Double?
+        fileprivate let rowID: Int64
+    }
+
     public struct MessagePage: Sendable {
         public let messages: [MailMessageSummary]
         public let hasMore: Bool
 
-        public init(messages: [MailMessageSummary], hasMore: Bool) {
+        public let nextCursor: PageCursor?
+
+        public init(messages: [MailMessageSummary], hasMore: Bool, nextCursor: PageCursor? = nil) {
+            self.nextCursor = nextCursor
             self.messages = messages
             self.hasMore = hasMore
         }
@@ -248,10 +256,42 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         limit: Int = 150,
         offset: Int = 0
     ) throws -> [MailMessageSummary] {
-        try withReadOnlyDB { db in
+        guard limit > 0 else { return [] }
+        return try fetchMessagePage(
+            mailboxID: mailboxID, onlyInbox: onlyInbox, onlyUnread: onlyUnread, onlyFlagged: onlyFlagged,
+            onlyWithAttachments: onlyWithAttachments, sinceDate: sinceDate, searchQuery: searchQuery,
+            limit: limit, offset: offset
+        ).messages
+    }
+
+    /// Fetches a paginated window of messages, seamlessly merging optional FTS5 body-search hits with SQL
+    /// subject/sender hits in chronological order so pagination (`hasMore`) works consistently.
+    public func fetchMessagePage(
+        mailboxID: Int64? = nil,
+        onlyInbox: Bool = false,
+        onlyUnread: Bool = false,
+        onlyFlagged: Bool = false,
+        onlyWithAttachments: Bool = false,
+        sinceDate: Date? = nil,
+        searchQuery: String = "",
+        bodyHitIDs: [Int64] = [],
+        fallbackAttachmentRowIDs: Set<Int64>? = nil,
+        limit: Int = 200,
+        after: PageCursor? = nil,
+        offset: Int = 0,
+        predicate: ((MailMessageSummary) -> Bool)? = nil
+    ) throws -> MessagePage {
+        let pageSize = min(max(1, limit), Int(Int32.max) - 1)
+        try Task.checkCancellation()
+        // One bound JSON array avoids SQLite's variable limit and keeps filtering and
+        // ordering in the native query. Swift tag predicates stream candidates until lookahead.
+        let bodyIDs = bodyHitIDs.isEmpty ? nil : String(decoding: try JSONEncoder().encode(bodyHitIDs), as: UTF8.self)
+        return try withReadOnlyDB { db in
             let schema = messageSchema(db: db)
             let labelTable = inspectLabelTable(db: db)
             let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
+            sqlite3_progress_handler(db, 2000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+            defer { sqlite3_progress_handler(db, 0, nil, nil) }
 
             var conditions: [String] = []
             if schema.hasDeleted {
@@ -285,51 +325,94 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
 
             let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedSearch.isEmpty {
-                conditions.append("(COALESCE(s.subject, '') LIKE ? OR COALESCE(a.address, '') LIKE ? OR COALESCE(a.comment, '') LIKE ?)")
+                let bodyClause = bodyIDs == nil ? "" : " OR m.ROWID IN (SELECT value FROM json_each(?))"
+                conditions.append("(COALESCE(s.subject, '') LIKE ? ESCAPE '!' OR COALESCE(a.address, '') LIKE ? ESCAPE '!' OR COALESCE(a.comment, '') LIKE ? ESCAPE '!'\(bodyClause))")
             }
+            let fallback = onlyWithAttachments && attachmentMsgCol == nil ? fallbackAttachmentRowIDs : nil
+            if fallback != nil {
+                conditions.append("m.ROWID IN (SELECT value FROM json_each(?))")
+            }
+            var items: [MailMessageSummary] = []
+            items.reserveCapacity(min(pageSize, 256))
+            var cursor: PageCursor?
+            // A disjunction with IS NULL makes SQLite scan the date index from the
+            // beginning. Seek first, then read undated rows only if the page needs them.
+            let passes = after?.timestamp == nil ? [false] : [false, true]
+            for nullTail in passes {
+                var conditions = conditions
+                if nullTail {
+                    conditions.append("\(schema.dateCol) IS NULL")
+                } else if let after {
+                    conditions.append(after.timestamp == nil
+                        ? "(\(schema.dateCol) IS NULL AND m.ROWID < ?)"
+                        : "(\(schema.dateCol), m.ROWID) < (?, ?)")
+                }
+                let whereClause = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+                let sql = """
+                \(Self.messageSelectFrom(schema: schema))
+                \(whereClause)
+                ORDER BY \(schema.dateCol) DESC, m.ROWID DESC
+                LIMIT ? OFFSET ?;
+                """
 
-            let whereClause = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
-            let sql = """
-            \(Self.messageSelectFrom(schema: schema))
-            \(whereClause)
-            ORDER BY \(schema.dateCol) DESC, m.ROWID DESC
-            LIMIT ? OFFSET ?;
-            """
+                let stmt = try prepareStatement(sql, on: db)
+                defer { sqlite3_finalize(stmt) }
 
-            let stmt = try prepareStatement(sql, on: db)
-            defer { sqlite3_finalize(stmt) }
-
-            var bindIdx: Int32 = 1
-            if let mailboxID {
-                sqlite3_bind_int64(stmt, bindIdx, mailboxID)
-                bindIdx += 1
-                if bindMailboxTwice {
+                var bindIdx: Int32 = 1
+                if let mailboxID {
                     sqlite3_bind_int64(stmt, bindIdx, mailboxID)
                     bindIdx += 1
+                    if bindMailboxTwice {
+                        sqlite3_bind_int64(stmt, bindIdx, mailboxID)
+                        bindIdx += 1
+                    }
                 }
-            }
-            if let sinceDate {
-                sqlite3_bind_double(stmt, bindIdx, sinceDate.timeIntervalSince1970)
-                bindIdx += 1
-            }
-            if !trimmedSearch.isEmpty {
-                let pattern = "%\(trimmedSearch)%"
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                for _ in 0..<3 {
-                    sqlite3_bind_text(stmt, bindIdx, pattern, -1, transient)
+                if let sinceDate {
+                    sqlite3_bind_double(stmt, bindIdx, sinceDate.timeIntervalSince1970)
                     bindIdx += 1
                 }
+                if !trimmedSearch.isEmpty {
+                    let pattern = literalContainsPattern(trimmedSearch)
+                    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                    for _ in 0..<3 {
+                        sqlite3_bind_text(stmt, bindIdx, pattern, -1, transient)
+                        bindIdx += 1
+                    }
+                }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                if !trimmedSearch.isEmpty, let bodyIDs {
+                    try checkBinding(sqlite3_bind_text(stmt, bindIdx, bodyIDs, -1, transient), db)
+                    bindIdx += 1
+                }
+                if let fallback {
+                    let json = String(decoding: try JSONEncoder().encode(fallback), as: UTF8.self)
+                    try checkBinding(sqlite3_bind_text(stmt, bindIdx, json, -1, transient), db)
+                    bindIdx += 1
+                }
+                if let after, !nullTail {
+                    if let timestamp = after.timestamp {
+                        try checkBinding(sqlite3_bind_double(stmt, bindIdx, timestamp), db)
+                        bindIdx += 1
+                    }
+                    try checkBinding(sqlite3_bind_int64(stmt, bindIdx, after.rowID), db)
+                    bindIdx += 1
+                }
+                // Swift-only tag rules must be evaluated before the page boundary.
+                sqlite3_bind_int(stmt, bindIdx, predicate == nil ? Int32(pageSize + 1 - items.count) : -1)
+                sqlite3_bind_int(stmt, bindIdx + 1, nullTail ? 0 : Int32(clamping: max(0, offset)))
+                while try nextIndexRow(stmt, db) {
+                    try Task.checkCancellation()
+                    let message = hydrateMessageSummary(from: stmt)
+                    guard predicate?(message) ?? true else { continue }
+                    if items.count == pageSize {
+                        return MessagePage(messages: items, hasMore: true, nextCursor: cursor)
+                    }
+                    items.append(message)
+                    let timestamp = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 5)
+                    cursor = PageCursor(timestamp: timestamp, rowID: message.id)
+                }
             }
-            sqlite3_bind_int(stmt, bindIdx, Int32(limit))
-            bindIdx += 1
-            sqlite3_bind_int(stmt, bindIdx, Int32(max(0, offset)))
-
-            var items: [MailMessageSummary] = []
-            items.reserveCapacity(min(limit, 256))
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                items.append(hydrateMessageSummary(from: stmt))
-            }
-            return items
+            return MessagePage(messages: items, hasMore: false)
         }
     }
 
@@ -458,89 +541,6 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         }
     }
 
-    /// Fetches a paginated window of messages, seamlessly merging optional FTS5 body-search hits with SQL
-    /// subject/sender hits in chronological order so pagination (`hasMore`) works consistently.
-    public func fetchMessagePage(
-        mailboxID: Int64? = nil,
-        onlyInbox: Bool = false,
-        onlyUnread: Bool = false,
-        onlyFlagged: Bool = false,
-        onlyWithAttachments: Bool = false,
-        sinceDate: Date? = nil,
-        searchQuery: String = "",
-        bodyHitIDs: [Int64] = [],
-        fallbackAttachmentRowIDs: Set<Int64>? = nil,
-        limit: Int = 200,
-        predicate: ((MailMessageSummary) -> Bool)? = nil
-    ) throws -> MessagePage {
-        let safeLimit = max(1, limit)
-        let fetchLimit = safeLimit + 1
-        var hasNativeAttachmentTable = false
-        if onlyWithAttachments {
-            hasNativeAttachmentTable = try withReadOnlyDB { db in
-                inspectAttachmentMessageColumn(db: db) != nil
-            }
-        }
-        let useFallbackAttachmentFilter = onlyWithAttachments && !hasNativeAttachmentTable
-
-        let effectivePredicate: ((MailMessageSummary) -> Bool)?
-        if useFallbackAttachmentFilter, let fallbackAttachmentRowIDs {
-            effectivePredicate = { msg in
-                fallbackAttachmentRowIDs.contains(msg.id) && (predicate?(msg) ?? true)
-            }
-        } else {
-            effectivePredicate = predicate
-        }
-
-        var rows = try fetchMessages(
-            mailboxID: mailboxID,
-            onlyInbox: onlyInbox,
-            onlyUnread: onlyUnread,
-            onlyFlagged: onlyFlagged,
-            onlyWithAttachments: onlyWithAttachments && hasNativeAttachmentTable,
-            sinceDate: sinceDate,
-            searchQuery: searchQuery,
-            limit: useFallbackAttachmentFilter ? max(fetchLimit, 1500) : fetchLimit
-        )
-        let sqlHasMore = rows.count > safeLimit
-
-        if !bodyHitIDs.isEmpty && !Task.isCancelled {
-            let existingIDs = Set(rows.map(\.id))
-            let extraIDs = bodyHitIDs.filter { !existingIDs.contains($0) }
-            if !extraIDs.isEmpty {
-                let extraRows = try fetchMessages(
-                    byRowIDs: extraIDs,
-                    mailboxID: mailboxID,
-                    onlyInbox: onlyInbox,
-                    onlyUnread: onlyUnread,
-                    onlyFlagged: onlyFlagged,
-                    onlyWithAttachments: onlyWithAttachments && hasNativeAttachmentTable,
-                    sinceDate: sinceDate,
-                    maxCount: effectivePredicate == nil ? fetchLimit : nil
-                )
-                rows.append(contentsOf: extraRows)
-                Self.sortMessagesDescending(&rows)
-            }
-        }
-
-        if let effectivePredicate {
-            let candidates = (sqlHasMore && bodyHitIDs.isEmpty && !useFallbackAttachmentFilter) ? Array(rows.prefix(safeLimit)) : rows
-            var filtered = candidates.filter(effectivePredicate)
-            let hasMore = (useFallbackAttachmentFilter ? false : sqlHasMore) || filtered.count > safeLimit
-            if filtered.count > safeLimit {
-                filtered = Array(filtered.prefix(safeLimit))
-            }
-            return MessagePage(messages: filtered, hasMore: hasMore)
-        }
-
-        let hasMore = sqlHasMore || rows.count > safeLimit
-        if rows.count > safeLimit {
-            rows = Array(rows.prefix(safeLimit))
-        }
-        return MessagePage(messages: rows, hasMore: hasMore)
-    }
-
-    /// Returns the subset of `candidates` that still exist (and are not deleted) in `Envelope Index`.
     public func existingRowIDs(in candidates: [Int64]) throws -> Set<Int64> {
         guard !candidates.isEmpty else { return [] }
         return try withReadOnlyDB { db in
@@ -814,6 +814,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         do {
             return try body(db)
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             // Reopen once on transient SQLite schema/file-swap errors after Mail.app rebuilds.
             if let existing = pooledDB {
                 sqlite3_close(existing)
@@ -893,7 +894,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                COALESCE(s.subject, '(无主题)'),
                COALESCE(a.address, ''),
                COALESCE(a.comment, ''),
-               COALESCE(\(schema.dateCol), 0),
+               \(schema.dateCol),
                COALESCE(m.read, 0),
                COALESCE(m.flagged, 0),
                COALESCE(m.mailbox, 0),
