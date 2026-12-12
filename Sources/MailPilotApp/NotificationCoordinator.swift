@@ -30,7 +30,9 @@ struct IncomingMailBatch {
     mutating func append(_ message: MailMessageSummary) {
         count += 1
         latest = message
-        if count == 4 { candidates.removeAll { $0.dateReceived < freshSince } }
+        if count == 4 {
+            candidates.removeAll { [freshSince] in $0.dateReceived < freshSince }
+        }
         if count <= 3 || message.dateReceived >= freshSince { candidates.append(message) }
     }
 }
