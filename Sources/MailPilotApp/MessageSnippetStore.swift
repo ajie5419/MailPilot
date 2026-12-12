@@ -19,6 +19,10 @@ final class MessageSnippetStore {
 
     subscript(id: Int64) -> String? { values[id] }
 
+    func waitForCurrentFetch() async {
+        await task?.value
+    }
+
     func cancel() {
         task?.cancel()
         task = nil

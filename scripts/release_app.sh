@@ -31,7 +31,12 @@ echo "==> 2/4 Building MailPilot.app..."
 ./scripts/build_app.sh
 
 APP_VERSION="$(defaults read "$APP_BUNDLE/Contents/Info.plist" CFBundleShortVersionString)"
-ZIP_NAME="MailPilot-${APP_VERSION}-macos-arm64.zip"
+BINARY_ARCH="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/MailPilot")"
+case "$BINARY_ARCH" in
+  arm64|x86_64) ;;
+  *) echo "Unexpected release architecture: $BINARY_ARCH" >&2; exit 1 ;;
+esac
+ZIP_NAME="MailPilot-${APP_VERSION}-macos-${BINARY_ARCH}.zip"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 SHA_PATH="${ZIP_PATH}.sha256"
 

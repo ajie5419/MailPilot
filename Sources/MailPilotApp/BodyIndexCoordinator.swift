@@ -31,6 +31,11 @@ final class BodyIndexCoordinator: ObservableObject {
         !hasCompletedFullSweep
     }
 
+    /// Wait for the currently scheduled sweep, including its main-actor state updates.
+    func waitForCurrentSweep() async {
+        await indexingTask?.value
+    }
+
     func searchRowIDs(query: String, limit: Int? = nil) async -> [Int64] {
         await index.searchRowIDs(query: query, limit: limit)
     }
