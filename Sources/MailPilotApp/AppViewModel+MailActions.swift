@@ -181,17 +181,6 @@ extension AppViewModel {
 
     // MARK: - Apple Mail Write Actions
 
-    func triggerNativeMailFetch() {
-        Task {
-            do {
-                try await MailAppleScriptBridge.triggerCheckForNewMail()
-                showToast("已通知系统 Mail.app 立即收信")
-            } catch {
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
     func beginReadOverride(rowID: Int64, isRead: Bool) -> UInt64 {
         nextReadOpToken &+= 1
         let token = nextReadOpToken

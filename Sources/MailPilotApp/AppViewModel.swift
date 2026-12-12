@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 #if canImport(MailPilotCore)
 import MailPilotCore
@@ -341,11 +342,12 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Internal State Shared Across Extensions
 
-    var reader: EnvelopeIndexReader?
-    private var indexingReader: EnvelopeIndexReader?
+    private let mailSync = MailSyncCoordinator()
+    var reader: EnvelopeIndexReader? { mailSync.connection?.reader }
+    private var indexingReader: EnvelopeIndexReader? { mailSync.connection?.indexingReader }
     private var nextPageCursor: EnvelopeIndexReader.PageCursor?
     @Published private(set) var isLoadingPage = false
-    var emlxParser: EmlxParser?
+    var emlxParser: EmlxParser? { mailSync.connection?.parser }
     let notificationManager = NotificationManager()
     let incomingMail = NotificationCoordinator()
     var cachedAccountLookup: [String: CachedAccountMeta] = [:]
@@ -377,13 +379,8 @@ final class AppViewModel: ObservableObject {
     private var searchDebounceTask: Task<Void, Never>?
     var autoMarkReadTask: Task<Void, Never>?
     var autoMarkReadTargetID: Int64?
-    private var watcher: MailDirectoryWatcher?
-    private var wakeObserver: NSObjectProtocol?
+    private var wakeObserver: AnyCancellable?
     private var appLifecycleObservers: [NSObjectProtocol] = []
-    private var isRefreshingMailboxes = false
-    private var needsFollowUpRefresh = false
-    private var pendingForceRefresh = false
-    private var lastKnownChangeSignature: EnvelopeIndexReader.ChangeSignature?
     private var cachedMessageTags: [Int64: [MailSmartTag]] = [:]
     private var bodyLoader = MessageBodyLoader()
     /// Keeps messages auto-marked as read during the current `.unread` session visible so reading never jumps away.
@@ -427,7 +424,6 @@ final class AppViewModel: ObservableObject {
         ai.startInitialLoads()
         requestNotificationPermissionOnLaunch()
         connectToNativeMail()
-        observeSystemWake()
         observeAppLifecycle()
         Task {
             let fetchedAccounts = await MailAppleScriptBridge.fetchAccounts()
@@ -438,6 +434,19 @@ final class AppViewModel: ObservableObject {
     }
 
     private func wireCoordinators() {
+        mailSync.canSkipUnchanged = { [weak self] in
+            guard let self else { return false }
+            return self.accessError == nil && self.pendingRemovedIDs.isEmpty && self.pendingReadOverrides.isEmpty
+        }
+        mailSync.onConnectionChanged = { [weak self] in self?.applyConnection($0) }
+        mailSync.onMailboxes = { [weak self] in self?.applyMailboxes($0) }
+        mailSync.onFetchFeedback = { [weak self] in self?.showToast($0) }
+        mailSync.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.accessError = error
+            self.statusText = self.reader == nil ? "等待授权" : "读取失败"
+        }
+
         bodyIndex.onIndexedRowIDsUpdated = { [weak self] updatedIDs in
             self?.bodyLoader.invalidate(updatedIDs)
             self?.snippets.indexed(updatedIDs)
@@ -689,7 +698,7 @@ final class AppViewModel: ObservableObject {
         menuBarPreviewTask?.cancel()
         menuBarPreviewTask = Task { [weak self] in
             do {
-                let (fetched, localUnreadExtras, recentInbox) = try await Self.runCancellableDetached(priority: .utility) {
+                let (fetched, localUnreadExtras, recentInbox) = try await runCancellableMailRead(priority: .utility) {
                     try Task.checkCancellation()
                     let page = try activeReader.fetchMessagePage(
                         mailboxID: nil,
@@ -1135,6 +1144,10 @@ final class AppViewModel: ObservableObject {
     }
 
     private func observeAppLifecycle() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.mailSync.handleWake() }
+            }
         let finishLaunching = NotificationCenter.default.addObserver(
             forName: NSApplication.didFinishLaunchingNotification,
             object: nil,
@@ -1190,140 +1203,43 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Connection & Sync
 
-    /// Triggers an immediate Mail.app fetch when the Mac wakes from sleep so new mail arrives right away.
-    private func observeSystemWake() {
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(2))
-                try? await MailAppleScriptBridge.triggerCheckForNewMail()
-                self?.refreshNow()
-            }
-        }
-    }
+    func connectToNativeMail() { mailSync.connect() }
+    func refreshNow() { mailSync.refresh() }
+    func triggerNativeMailFetch() { mailSync.fetchNewMail() }
 
-    func connectToNativeMail() {
-        watcher?.stop()
-        watcher = nil
-        isWatchingLive = false
-
-        do {
-            let discovered = try EnvelopeIndexReader.discoverDefault()
-            self.reader = discovered
-            // Background sweeps must not hold the foreground reader's connection lock.
-            self.indexingReader = EnvelopeIndexReader(mailVersionURL: discovered.mailVersionURL, databaseURL: discovered.databaseURL)
-            self.bodyLoadTask?.cancel()
-            self.bodyLoader = MessageBodyLoader()
-            self.snippets.clear()
-            let parser = EmlxParser(mailRootURL: discovered.mailVersionURL)
-            self.emlxParser = parser
-            if let indexingReader { bodyIndex.connect(reader: indexingReader, parser: parser) }
-            if selectedMessageID != nil { loadSelectedMessageBody() }
-            self.clearVerificationCodeCache()
-            self.lastKnownChangeSignature = nil
-            self.accessError = nil
-
-            let mailDataDir = discovered.databaseURL.deletingLastPathComponent()
-            self.watcher = MailDirectoryWatcher(directoryURL: mailDataDir) { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.handleLiveFileChange()
-                }
-            }
-            self.isWatchingLive = true
-            self.statusText = "已实时监听 \(discovered.mailVersionURL.lastPathComponent)"
-            restartIncomingMailChecks()
-            refreshNow()
-        } catch let err as MailAccessError {
-            self.accessError = err
-            self.statusText = "等待授权"
-        } catch {
-            self.accessError = .queryFailed(message: error.localizedDescription)
-            self.statusText = "连接失败"
-        }
-    }
-
-    /// Runs a detached operation while propagating cancellation from the calling Swift concurrency task.
-    private nonisolated static func runCancellableDetached<T: Sendable>(
-        priority: TaskPriority = .userInitiated,
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        let detached = Task.detached(priority: priority, operation: operation)
-        return try await withTaskCancellationHandler {
-            try await detached.value
-        } onCancel: {
-            detached.cancel()
-        }
-    }
-
-    func refreshNow(skipIfUnchanged: Bool = false) {
-        guard let reader else {
-            connectToNativeMail()
+    private func applyConnection(_ connection: MailSyncCoordinator.Connection?) {
+        // Discard results and cursors tied to the old database, including failed reconnects.
+        reloadGeneration &+= 1
+        reloadTask?.cancel()
+        searchDebounceTask?.cancel()
+        nextPageCursor = nil
+        isLoadingPage = false
+        hasMoreMessages = false
+        bodyLoader = MessageBodyLoader()
+        snippets.clear()
+        clearVerificationCodeCache()
+        isWatchingLive = connection != nil
+        if selectedMessageID != nil { loadSelectedMessageBody() }
+        restartIncomingMailChecks()
+        guard let connection else {
+            bodyIndex.disconnect()
             return
         }
-        // Coalesce concurrent WAL/manual refresh bursts into at most one follow-up pass.
-        if isRefreshingMailboxes {
-            needsFollowUpRefresh = true
-            if !skipIfUnchanged {
-                pendingForceRefresh = true
-            }
-            return
-        }
-        isRefreshingMailboxes = true
-        needsFollowUpRefresh = false
-        let previousSignature = lastKnownChangeSignature
-        let canSkipUnchanged = skipIfUnchanged
-            && previousSignature != nil
-            && accessError == nil
-            && pendingRemovedIDs.isEmpty
-            && pendingReadOverrides.isEmpty
+        bodyIndex.connect(reader: connection.indexingReader, parser: connection.parser)
+        accessError = nil
+        statusText = "已实时监听 \(connection.reader.mailVersionURL.lastPathComponent)"
+    }
 
-        Task { [weak self] in
-            defer {
-                if let self {
-                    self.isRefreshingMailboxes = false
-                    if self.needsFollowUpRefresh {
-                        let force = self.pendingForceRefresh
-                        self.needsFollowUpRefresh = false
-                        self.pendingForceRefresh = false
-                        self.refreshNow(skipIfUnchanged: !force)
-                    }
-                }
-            }
-            do {
-                let currentSignature = try await Self.runCancellableDetached(priority: .userInitiated) {
-                    try reader.fetchChangeSignature()
-                }
-                guard let self else { return }
-                if canSkipUnchanged && currentSignature == previousSignature {
-                    return
-                }
-                let fetchedMailboxes = try await Self.runCancellableDetached(priority: .userInitiated) {
-                    try reader.fetchMailboxes()
-                }
-                self.lastKnownChangeSignature = currentSignature
-                if self.mailboxes != fetchedMailboxes {
-                    self.mailboxes = fetchedMailboxes
-                } else {
-                    self.updateDockUnreadBadge()
-                }
-                if self.accessError != nil {
-                    self.accessError = nil
-                }
-                self.syncAccountsIfUnknownMailboxPresent(fetchedMailboxes)
-                self.reloadMessages()
-                self.checkIncomingMail()
-            } catch is CancellationError {
-                return
-            } catch let err as MailAccessError {
-                self?.accessError = err
-                self?.statusText = "读取失败"
-            } catch {
-                self?.statusText = "读取异常：\(error.localizedDescription)"
-            }
+    private func applyMailboxes(_ fetched: [MailboxInfo]) {
+        if mailboxes != fetched {
+            mailboxes = fetched
+        } else {
+            updateDockUnreadBadge()
         }
+        if accessError != nil { accessError = nil }
+        syncAccountsIfUnknownMailboxPresent(fetched)
+        reloadMessages()
+        checkIncomingMail()
     }
 
     func reloadMessages() {
@@ -1372,7 +1288,7 @@ final class AppViewModel: ObservableObject {
                     : nil
                 guard !Task.isCancelled, self.reloadGeneration == generation else { return }
 
-                let (page, precomputedTags, pinnedFetchedMessage) = try await Self.runCancellableDetached(priority: .userInitiated) {
+                let (page, precomputedTags, pinnedFetchedMessage) = try await runCancellableMailRead(priority: .userInitiated) {
                     try request.fetch(reader: reader, limit: baseLimit, after: cursor,
                                       bodyHitIDs: bodyHitIDs, fallbackAttachmentRowIDs: fallbackAttachmentRowIDs,
                                       pinnedIDToInclude: pinnedIDToInclude)
@@ -1562,11 +1478,6 @@ final class AppViewModel: ObservableObject {
     func loadMoreMessages() {
         guard !isLoadingPage, hasMoreMessages, let nextPageCursor else { return }
         loadMessagePage(after: nextPageCursor)
-    }
-
-    private func handleLiveFileChange() {
-        // Skip redundant full reloads when Mail.app writes a no-op WAL heartbeat.
-        refreshNow(skipIfUnchanged: true)
     }
 
     private func scheduleSearchReload() {

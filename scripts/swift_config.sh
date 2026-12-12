@@ -30,6 +30,8 @@ TEST_SOURCES=(
   Sources/MailPilotApp/MailListQuery.swift
   Sources/MailPilotApp/BodyIndexCoordinator.swift
   Sources/MailPilotApp/NotificationCoordinator.swift
+  Sources/MailPilotApp/MailSyncCoordinator.swift
+  Tests/MailSyncTests.swift
   Tests/NotificationTests.swift
   Tests/StandaloneTestRunner.swift
   Tests/ChatGPTTests.swift

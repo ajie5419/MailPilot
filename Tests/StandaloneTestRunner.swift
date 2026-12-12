@@ -181,6 +181,7 @@ struct StandaloneTestRunner {
     }
 
     static func main() async throws {
+        try await MailSyncTests.run()
         await NotificationTests.run()
         try await testAISessionIsolation()
         try await testForwardAndUndo()
