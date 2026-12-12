@@ -284,146 +284,122 @@ public enum MailAppleScriptBridge {
         )
     }
 
-    /// Moves a message to Trash in macOS Mail.app.
-    public static func deleteMessage(rowID: Int64) async throws {
-        let script = """
-        tell application "Mail"
-            try
-                set inboxMsgs to (every message of inbox whose id is \(rowID))
-                if (count of inboxMsgs) > 0 then
-                    delete (item 1 of inboxMsgs)
-                    return "OK"
-                end if
-            end try
-            repeat with acct in accounts
-                repeat with mb in mailboxes of acct
-                    try
-                        set targetMsgs to (every message of mb whose id is \(rowID))
-                        if (count of targetMsgs) > 0 then
-                            delete (item 1 of targetMsgs)
-                            return "OK"
-                        end if
-                    end try
-                end repeat
-            end repeat
-            return "NOT_FOUND"
-        end tell
-        """
-        let result = try await runAppleScript(script)
-        if result == "NOT_FOUND" {
-            throw MailAccessError.appleScriptFailed(message: "未在 Mail.app 中找到该邮件")
+    public struct MoveReceipt: Sendable {
+        public let rowID: Int64
+        let accountID: String
+        let path: [String]
+
+        init(rowID: Int64, output: String) throws {
+            let fields = output.components(separatedBy: "\u{1F}")
+            guard fields.count >= 4, fields.first == "OK", fields.last == "END",
+                  fields.allSatisfy({ !$0.isEmpty }) else {
+                throw MailAccessError.appleScriptFailed(message: "未能确认原邮件位置")
+            }
+            self.rowID = rowID
+            accountID = fields[1]
+            path = Array(fields.dropFirst(2).dropLast())
         }
     }
 
-    /// Moves a message to the account's Archive / All Mail mailbox in macOS Mail.app.
-    /// Fast path checks `inbox` first so consecutive archive clicks complete in milliseconds.
-    public static func archiveMessage(rowID: Int64) async throws {
-        let script = """
+    // Traverse the native hierarchy. Display names in the sidebar may be localized or shared by siblings.
+    private static let locateHandler = """
+    on locateMail(parentBox, wantedID, prefixPath)
         tell application "Mail"
-            set targetMsg to missing value
-            set targetAcct to missing value
-            try
-                set inboxMsgs to (every message of inbox whose id is \(rowID))
-                if (count of inboxMsgs) > 0 then
-                    set targetMsg to item 1 of inboxMsgs
-                    set targetAcct to account of mailbox of targetMsg
+            repeat with candidateBox in (get mailboxes of parentBox)
+                set boxName to (name of candidateBox) as text
+                set boxPath to prefixPath & {boxName}
+                try
+                    set hits to (every message of candidateBox whose id is wantedID)
+                    if (count of hits) > 0 then return {item 1 of hits, boxPath}
+                end try
+                if (count of mailboxes of candidateBox) > 0 then
+                    set nestedHit to my locateMail(candidateBox, wantedID, boxPath)
+                    if nestedHit is not missing value then return nestedHit
                 end if
-            end try
+            end repeat
+        end tell
+        return missing value
+    end locateMail
+    """
 
-            if targetMsg is missing value then
-                repeat with acct in accounts
-                    repeat with mb in mailboxes of acct
-                        try
-                            set foundMsgs to (every message of mb whose id is \(rowID))
-                            if (count of foundMsgs) > 0 then
-                                set targetMsg to item 1 of foundMsgs
-                                set targetAcct to acct
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                    if targetMsg is not missing value then exit repeat
-                end repeat
-            end if
-
-            if targetMsg is missing value then
-                return "NOT_FOUND"
-            end if
-
+    static func moveScript(rowID: Int64, isDelete: Bool) -> String {
+        let action = isDelete ? "delete targetMsg" : """
             set archiveBox to missing value
-            repeat with mb in mailboxes of targetAcct
-                set mbName to name of mb
-                if mbName is "Archive" or mbName is "All Mail" or mbName is "归档" or mbName is "所有邮件" then
-                    set archiveBox to mb
+            repeat with mb in (get mailboxes of targetAcct)
+                if (name of mb) is in {"Archive", "All Mail", "归档", "所有邮件"} then
+                    set archiveBox to contents of mb
                     exit repeat
                 end if
             end repeat
-
-            if archiveBox is missing value then
-                return "NO_ARCHIVE"
-            end if
-
+            if archiveBox is missing value then error "该账号未配置归档文件夹"
             move targetMsg to archiveBox
-            return "OK"
+        """
+        return """
+        \(locateHandler)
+        tell application "Mail"
+            set foundItem to missing value
+            try
+                set hits to (every message of inbox whose id is \(rowID))
+                if (count of hits) > 0 then
+                    set inboxMsg to item 1 of hits
+                    set targetAcct to account of mailbox of inboxMsg
+                    set foundItem to {inboxMsg, {name of mailbox of inboxMsg}}
+                end if
+            end try
+            if foundItem is missing value then
+                repeat with acct in (get accounts)
+                    set foundItem to my locateMail(acct, \(rowID), {})
+                    if foundItem is not missing value then
+                        set targetAcct to contents of acct
+                        exit repeat
+                    end if
+                end repeat
+            end if
+            if foundItem is missing value then error "未找到原邮件"
+            set targetMsg to item 1 of foundItem
+            set sep to character id 31
+            set receiptText to "OK" & sep & (id of targetAcct as text)
+            repeat with partName in item 2 of foundItem
+                if (contents of partName) contains sep then error "无法记录原文件夹路径"
+                set receiptText to receiptText & sep & (contents of partName)
+            end repeat
+            \(action)
+            return receiptText & sep & "END"
         end tell
         """
-        let result = try await runAppleScript(script)
-        if result == "NO_ARCHIVE" {
-            throw MailAccessError.appleScriptFailed(message: "该邮箱账号未配置「归档」文件夹，无法自动归档")
-        }
-        if result == "NOT_FOUND" {
-            throw MailAccessError.appleScriptFailed(message: "未在 Mail.app 中找到该邮件")
-        }
     }
 
-    /// Moves a recently archived or deleted message back into its account's Inbox (used for Undo).
-    public static func moveMessageToInbox(rowID: Int64) async throws {
-        let script = """
+    public static func moveForUndo(rowID: Int64, isDelete: Bool) async throws -> MoveReceipt {
+        let output = try await runAppleScript(moveScript(rowID: rowID, isDelete: isDelete))
+        return try MoveReceipt(rowID: rowID, output: output)
+    }
+
+    static func restoreScript(_ receipt: MoveReceipt) -> String {
+        let names = receipt.path.map { "\"\(escapeAppleScriptString($0))\"" }.joined(separator: ", ")
+        return """
+        \(locateHandler)
         tell application "Mail"
-            set targetMsg to missing value
-            set targetAcct to missing value
-            repeat with acct in accounts
-                repeat with mb in mailboxes of acct
-                    try
-                        set foundMsgs to (every message of mb whose id is \(rowID))
-                        if (count of foundMsgs) > 0 then
-                            set targetMsg to item 1 of foundMsgs
-                            set targetAcct to acct
-                            exit repeat
-                        end if
-                    end try
-                end repeat
-                if targetMsg is not missing value then exit repeat
+            set matchesAccounts to (every account whose id is "\(escapeAppleScriptString(receipt.accountID))")
+            if (count of matchesAccounts) is not 1 then error "找不到原账号"
+            set targetAcct to item 1 of matchesAccounts
+            set destBox to targetAcct
+            repeat with partName in {\(names)}
+                set wantedName to contents of partName
+                set matchingBoxes to (every mailbox of destBox whose name is wantedName)
+                if (count of matchingBoxes) is not 1 then error "无法确定原文件夹"
+                set destBox to item 1 of matchingBoxes
             end repeat
-
-            if targetMsg is missing value then
-                return "NOT_FOUND"
-            end if
-
-            set inboxBox to missing value
-            repeat with mb in mailboxes of targetAcct
-                set mbName to name of mb
-                if mbName is "INBOX" or mbName is "Inbox" or mbName is "收件箱" then
-                    set inboxBox to mb
-                    exit repeat
-                end if
-            end repeat
-
-            if inboxBox is missing value then
-                return "NO_INBOX"
-            end if
-
-            move targetMsg to inboxBox
+            set foundItem to my locateMail(targetAcct, \(receipt.rowID), {})
+            if foundItem is missing value then error "未在原账号找到邮件"
+            set targetMsg to item 1 of foundItem
+            move targetMsg to destBox
             return "OK"
         end tell
         """
-        let result = try await runAppleScript(script)
-        if result == "NO_INBOX" {
-            throw MailAccessError.appleScriptFailed(message: "未找到该账号的收件箱，无法撤销")
-        }
-        if result == "NOT_FOUND" {
-            throw MailAccessError.appleScriptFailed(message: "未在 Mail.app 中找到该邮件，无法撤销")
-        }
+    }
+
+    public static func restoreMessage(_ receipt: MoveReceipt) async throws {
+        _ = try await runAppleScript(restoreScript(receipt))
     }
 
     private static func composeAndDispatch(

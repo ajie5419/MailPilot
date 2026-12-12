@@ -24,6 +24,8 @@ swiftc \
   -framework Vision \
   -o "$TEST_BIN" \
   Sources/MailPilotCore/*.swift \
+  Sources/MailPilotApp/ComposeDraftState.swift \
+  Sources/MailPilotApp/ComposeCoordinator.swift \
   Tests/StandaloneTestRunner.swift \
   Tests/ChatGPTTests.swift
 

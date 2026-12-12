@@ -52,6 +52,10 @@ final class BodyIndexCoordinator: ObservableObject {
         return count
     }
 
+    func restoreRowID(_ rowID: Int64) {
+        deletedRowIDsInFlight.remove(rowID)
+    }
+
     func deleteRowIDs(_ rowIDs: [Int64]) async {
         guard !rowIDs.isEmpty else { return }
         for id in rowIDs {
