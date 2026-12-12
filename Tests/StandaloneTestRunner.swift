@@ -72,12 +72,12 @@ struct StandaloneTestRunner {
         }, changed: {})
         store.show([1])
         store.show([2])
-        for _ in 0..<100 where store[2] == nil { await Task.yield() }
+        await store.waitForCurrentFetch()
         assertTrue(store[1] == nil, "cancelled list cannot repopulate previews")
         assertEqual(store[2], "row 2 v1", "preview excludes attachment metadata")
         revision = 2
         store.indexed([2])
-        for _ in 0..<100 where store[2] == "row 2 v1" { await Task.yield() }
+        await store.waitForCurrentFetch()
         assertEqual(store[2], "row 2 v2", "index update refreshes visible preview")
         store.remove([2])
         assertTrue(store[2] == nil, "deleted preview removed")
@@ -1340,7 +1340,8 @@ struct StandaloneTestRunner {
             "preserves explanatory clause before a stripped URL"
         )
 
-        print("ALL 40 CORE TEST SUITES PASSED")
         try await ChatGPTTests.run()
+        try await PerformanceTests.run()
+        print("ALL MAILPILOT TEST SUITES PASSED")
     }
 }

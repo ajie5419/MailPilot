@@ -2,8 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-MODULE_CACHE="${TMPDIR:-/tmp}/mailpilot-clang-module-cache"
-mkdir -p "$MODULE_CACHE"
 cd "$ROOT_DIR"
 
 fail() {
@@ -41,6 +39,13 @@ if ! grep -Eq '^[[:space:]]*parameters\.requiredLocalEndpoint[[:space:]]*=[[:spa
   fail "The ChatGPT callback listener must bind to IPv4 loopback."
 fi
 
+for script in scripts/*.sh; do bash -n "$script"; done
+if [[ "${1:-}" == --static ]]; then
+  echo "Static source and shell checks passed."
+  exit 0
+fi
+source scripts/swift_config.sh
+
 echo "[4/6] Checking all SF Symbol literals against macOS catalog..."
 swift -e '
 import AppKit
@@ -73,42 +78,9 @@ print("Verified \(checked) SF Symbol literals.")
 ' "$ROOT_DIR/Sources/MailPilotApp"
 
 echo "[5/6] Typechecking app sources with -warnings-as-errors..."
-swiftc \
-  -typecheck \
-  -warnings-as-errors \
-  -parse-as-library \
-  -target arm64-apple-macosx14.0 \
-  -module-cache-path "$MODULE_CACHE" \
-  -lsqlite3 \
-  -framework SwiftUI \
-  -framework AppKit \
-  -framework CoreServices \
-  -framework Security \
-  -framework Network \
-  -framework WebKit \
-  -framework UserNotifications \
-  -framework PDFKit \
-  -framework Vision \
-  -framework ServiceManagement \
-  Sources/MailPilotCore/*.swift \
-  Sources/MailPilotApp/*.swift
+swiftc -typecheck -warnings-as-errors "${APP_FLAGS[@]}" "${APP_SOURCES[@]}"
 
 echo "[6/6] Typechecking test runner with -warnings-as-errors..."
-swiftc \
-  -typecheck \
-  -warnings-as-errors \
-  -parse-as-library \
-  -target arm64-apple-macosx14.0 \
-  -module-cache-path "$MODULE_CACHE" \
-  -lsqlite3 \
-  -framework AppKit \
-  -framework CoreServices \
-  -framework Security \
-  -framework Network \
-  -framework PDFKit \
-  -framework Vision \
-  Sources/MailPilotCore/*.swift \
-  Tests/StandaloneTestRunner.swift \
-  Tests/ChatGPTTests.swift
+swiftc -typecheck -warnings-as-errors "${COMMON_FLAGS[@]}" "${TEST_SOURCES[@]}"
 
 echo "ALL 6 LINT CHECKS PASSED"

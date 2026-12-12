@@ -38,34 +38,16 @@ STAGING_BUNDLE="$DIST_DIR/.${APP_NAME}.staging.app"
 CONTENTS_DIR="$STAGING_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-MODULE_CACHE="${TMPDIR:-/tmp}/mailpilot-clang-module-cache"
+cd "$ROOT_DIR"
+source scripts/swift_config.sh
 DEFAULT_CERT_NAME="MailPilot Dev"
 
-mkdir -p "$MODULE_CACHE" "$DIST_DIR"
+mkdir -p "$DIST_DIR"
 rm -rf "$STAGING_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "Compiling ${APP_NAME} ${APP_VERSION} (build ${BUILD_VERSION}) with swiftc..."
-cd "$ROOT_DIR"
-swiftc \
-  -O \
-  -parse-as-library \
-  -target arm64-apple-macosx14.0 \
-  -module-cache-path "$MODULE_CACHE" \
-  -lsqlite3 \
-  -framework SwiftUI \
-  -framework AppKit \
-  -framework CoreServices \
-  -framework Security \
-  -framework Network \
-  -framework WebKit \
-  -framework UserNotifications \
-  -framework PDFKit \
-  -framework Vision \
-  -framework ServiceManagement \
-  -o "$MACOS_DIR/${APP_NAME}" \
-  Sources/MailPilotCore/*.swift \
-  Sources/MailPilotApp/*.swift
+swiftc -O "${APP_FLAGS[@]}" -o "$MACOS_DIR/$APP_NAME" "${APP_SOURCES[@]}"
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -110,7 +92,7 @@ if [[ ! -f "$ICON_CACHE" || "$ROOT_DIR/scripts/generate_icon.swift" -nt "$ICON_C
   ICONSET_DIR="$ICON_TMP_DIR/MailPilot.iconset"
   ICON_OUT="$ICON_TMP_DIR/MailPilotCrane.icns"
   swiftc \
-    -target arm64-apple-macosx14.0 \
+    -target "$SWIFT_TARGET" \
     -module-cache-path "$MODULE_CACHE" \
     -framework AppKit \
     -o "$ICON_GEN_BIN" \
@@ -141,9 +123,22 @@ else
   codesign --force --deep --sign - "$STAGING_BUNDLE"
 fi
 
-# Atomically swap the verified staging bundle into place so a failed build never deletes the previous working app.
-rm -rf "$APP_BUNDLE"
-mv "$STAGING_BUNDLE" "$APP_BUNDLE"
+# Check the staged binary and signature before touching the previous build.
+lipo "$MACOS_DIR/$APP_NAME" -verify_arch "$MAILPILOT_ARCH"
+plutil -lint "$CONTENTS_DIR/Info.plist"
+codesign --verify --deep --strict "$STAGING_BUNDLE"
+if [[ -e "$APP_BUNDLE" ]]; then
+  BACKUP_DIR="$(mktemp -d "$DIST_DIR/.previous.XXXXXX")"
+  mv "$APP_BUNDLE" "$BACKUP_DIR/"
+  if ! mv "$STAGING_BUNDLE" "$APP_BUNDLE"; then
+    mv "$BACKUP_DIR/$APP_NAME.app" "$APP_BUNDLE"
+    rmdir "$BACKUP_DIR"
+    exit 1
+  fi
+  rm -rf "$BACKUP_DIR"
+else
+  mv "$STAGING_BUNDLE" "$APP_BUNDLE"
+fi
 
 # Refresh macOS LaunchServices icon registration unless caller (e.g. install_app.sh) handles final install registration
 touch "$APP_BUNDLE"

@@ -501,9 +501,11 @@ final class AIAssistantController: ObservableObject {
                 return
             }
             guard !Task.isCancelled, self.inlineRequestID == reqID else { return }
+            let timing = PerformanceSpan(.translationPreparation)
             let prepared = await AIContentProcessor.prepareTranslation(message: message, body: body,
                 effectiveTarget: effectiveTarget, configSnapshot: configSnapshot)
             guard !Task.isCancelled, self.inlineRequestID == reqID, self.currentSelectedMessageID?() == targetID else { return }
+            timing?.finish()
             let chunks = prepared.chunks
             let originalCharCount = prepared.originalCount
             let wasCapped = prepared.capped

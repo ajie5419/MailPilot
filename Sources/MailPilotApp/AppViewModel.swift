@@ -93,6 +93,7 @@ enum DefaultsStore {
 final class AppViewModel: ObservableObject {
     // MARK: - Child Coordinators (isolated ObservableObjects for scoped SwiftUI updates)
 
+    private var firstListTiming = PerformanceSpan(.firstList)
     let bodyIndex = BodyIndexCoordinator()
     let ai = AIAssistantController()
     let compose = ComposeCoordinator()
@@ -1355,6 +1356,7 @@ final class AppViewModel: ObservableObject {
                                     since: filterDateRange.cutoffDate, tags: tagSettings)
         let query = searchQuery
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timing = PerformanceSpan(appending ? .nextPage : (trimmedQuery.isEmpty ? .reload : .search))
         let baseLimit = appending ? 200 : currentPageLimit
         let indexCoordinator = bodyIndex
         reloadGeneration &+= 1
@@ -1471,6 +1473,9 @@ final class AppViewModel: ObservableObject {
                 if messagesChanged {
                     self.messages = filtered
                 }
+                timing?.finish()
+                self.firstListTiming?.finish()
+                self.firstListTiming = nil
                 if self.hasMoreMessages != page.hasMore {
                     self.hasMoreMessages = page.hasMore
                 }
@@ -1658,6 +1663,7 @@ final class AppViewModel: ObservableObject {
             }
         }
         isLoadingBody = true
+        let timing = PerformanceSpan(.body)
         let loader = bodyLoader
         bodyLoadTask = Task { [weak self] in
             let rendered = await loader.load(id: id, parser: parser)
@@ -1668,6 +1674,7 @@ final class AppViewModel: ObservableObject {
             self.selectedBodyMessageID = id
             self.selectedPlainAttributedText = rendered.attributedPlain
             self.selectedBodyHasRemoteResources = rendered.hasRemoteResources
+            timing?.finish()
         }
 
         scheduleAutoMarkReadIfNeeded(for: id)

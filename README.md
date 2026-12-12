@@ -42,13 +42,13 @@
 
 ## 构建、测试与安装
 
-无需完整 Xcode，仅需 macOS Command Line Tools（Apple Silicon `arm64`，macOS 14.0+）：
+无需完整 Xcode，仅需 macOS Command Line Tools（macOS 14.0+，按当前终端架构选择 `arm64` 或 `x86_64`）：
 
 ```bash
-# 1. 运行全部核心单元测试（41 组核心套件 + ChatGPT 专项测试）
+# 1. 运行静态检查、核心与应用层测试、ChatGPT 专项测试和性能基准
 ./scripts/run_tests.sh
 
-# 2. 编译打包为标准 macOS .app（自动从 Git Tag 推导版本号，原子替换不破坏旧版本）
+# 2. 编译打包为标准 macOS .app（自动从 Git Tag 推导版本号，先验证架构、Info.plist 和签名，再替换旧版本）
 ./scripts/build_app.sh
 
 # 3. 一键构建、安装到 /Applications/MailPilot.app 并启动（推荐）
@@ -60,6 +60,24 @@
 # 5. 安全同步远端最新提交与标签（默认远端 origin、默认分支 main，仅在工作区干净时 fast-forward）
 ./scripts/auto_sync.sh
 ```
+
+### 性能检查
+
+使用 `./scripts/lint.sh --static` 可单独检查源码约束和 Shell 语法。`./scripts/lint.sh` 还会在 Mac 上检查 SF Symbols，并对应用及测试执行严格类型检查。测试、检查和打包共用 `scripts/swift_config.sh` 的源文件清单与目标平台。
+
+`./scripts/run_tests.sh` 在临时数据库中翻阅 10,000 封邮件、搜索 2,000 条正文，并验证并发读取与索引故障恢复。分页顺序、读取的候选条数和缓存一致性决定测试成败。耗时输出到终端和 GitHub Actions 任务摘要，跨机器的耗时不直接比较。
+
+如需测量真实邮箱，先退出 MailPilot，在一个终端查看本机日志，再从另一个终端启动应用：
+
+```bash
+log stream --level info --predicate 'subsystem == "MailPilot" AND category == "Performance"'
+```
+
+```bash
+MAILPILOT_PERF=1 /Applications/MailPilot.app/Contents/MacOS/MailPilot
+```
+
+计时默认关闭，只记录操作名和毫秒数。覆盖视图模型初始化到首批列表提交、刷新、翻页、搜索、正文加载和翻译预处理。翻译预处理不含网络请求。退出后正常打开即可关闭计时。
 
 > 定时同步说明：`./scripts/auto_sync.sh` 支持通过 `MAILPILOT_REPO_DIR`（默认脚本所在仓库根目录）、`MAILPILOT_SYNC_REMOTE`（默认 `origin`）、`MAILPILOT_SYNC_BRANCH`（默认 `main`）和 `MAILPILOT_SYNC_LOG`（日志路径，**必须放在仓库外部**或被 `.gitignore` 忽略的路径，避免日志变成未跟踪文件阻塞后续同步）配置。配合 `cron` 示例（建议使用脚本绝对路径与仓库外日志）：
 > ```cron
@@ -81,7 +99,7 @@ NOTARY_PROFILE="MailPilotNotary" \
 ```
 
 仓库同时内置 GitHub Actions 流水线：
-- [ci.yml](.github/workflows/ci.yml)：每次推送或 PR 自动在 `macos-15` 运行测试并验证 `.app` 编译；
+- [ci.yml](.github/workflows/ci.yml)：向 main 推送或提交 PR 时自动在 `macos-15` 运行测试并验证 `.app` 编译；
 - [release.yml](.github/workflows/release.yml)：推送 `v*` 标签自动构建、可选公证并发布带 `.zip` 与 `.sha256` 的 GitHub Release。
 
 ---
@@ -98,4 +116,4 @@ NOTARY_PROFILE="MailPilotNotary" \
 
 ## 验证范围
 
-`./scripts/run_tests.sh` 包含 **41 组核心测试**（涵盖只读索引、Gmail 多标签、FTS5 trigram 全文更新/删除与事务回滚、大附件流式分块惰性解析、本地附件文本抽取与离线 OCR 逻辑、附件名索引与日期/附件筛选、8bit GB18030 编码、内嵌 `cid:` 图片、O(1) `.emlx` 分桶定位、kqueue WAL 监听与 `stat()` 兜底、写信附件脚本与 BCC 生成、收件人/本地联系人联想、API Key 钥匙串隔离、OAuth 表单编码等）以及 ChatGPT 专项测试。所有单测均在本地合成数据上运行，不读取真实邮件或凭据。
+`./scripts/run_tests.sh` 包含核心与应用层测试（涵盖只读索引、Gmail 多标签、FTS5 trigram 全文更新/删除与事务回滚、大附件流式分块惰性解析、本地附件文本抽取与离线 OCR 逻辑、附件名索引与日期/附件筛选、8bit GB18030 编码、内嵌 `cid:` 图片、O(1) `.emlx` 分桶定位、kqueue WAL 监听与 `stat()` 兜底、写信附件脚本与 BCC 生成、收件人/本地联系人联想、API Key 钥匙串隔离、OAuth 表单编码等）以及 ChatGPT 专项测试。所有单测均在本地合成数据上运行，不读取真实邮件或凭据。
