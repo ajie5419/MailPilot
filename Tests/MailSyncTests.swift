@@ -106,7 +106,55 @@ enum MailSyncTests {
         sync.refresh()
         await sync.waitUntilIdle()
         precondition(counts.count == 6 && sync.connection?.reader === reader, "manual refresh reconnects")
+        try await stateSwaps(root: root)
         try await reconnectDuringRead(reader: reader)
+    }
+
+    /// Simulate Apple Mail committing both changes before the directory watcher fires.
+    private static func stateSwaps(root: URL) async throws {
+        let file = root.appendingPathComponent("swaps.sqlite")
+        var db: OpaquePointer?
+        let status = sqlite3_open(file.path, &db)
+        defer { sqlite3_close(db) }
+        precondition(status == SQLITE_OK)
+        func execute(_ sql: String) {
+            let status = sqlite3_exec(db, sql, nil, nil, nil)
+            precondition(status == SQLITE_OK, "State swap SQL failed")
+        }
+        execute("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE messages (ROWID INTEGER PRIMARY KEY, mailbox INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER);
+            INSERT INTO mailboxes VALUES (1,'imap://TEST/INBOX'), (2,'imap://TEST/Archive');
+            INSERT INTO messages VALUES (1,1,0,0,0), (65537,2,1,1,0);
+            """)
+        let reader = EnvelopeIndexReader(mailVersionURL: root, databaseURL: file)
+        let sync = MailSyncCoordinator(discover: { reader }, watch: { _, _ in nil })
+        var inboxCounts: [Int] = []
+        sync.onMailboxes = { rows in
+            inboxCounts.append(rows.first(where: { $0.id == 1 })?.unreadCount ?? -1)
+        }
+        sync.connect()
+        await sync.waitUntilIdle()
+        let initial = try reader.fetchChangeSignature()
+        let independent = EnvelopeIndexReader(mailVersionURL: root, databaseURL: file)
+        let otherSignature = try independent.fetchChangeSignature()
+        precondition(initial != otherSignature, "Do not compare SQLite version counters across connections")
+        execute("UPDATE messages SET read = 1 - read")
+        sync.refresh(.automatic)
+        await sync.waitUntilIdle()
+        let readSwap = try reader.fetchChangeSignature()
+        precondition(initial.unreadCount == readSwap.unreadCount && inboxCounts == [1, 0],
+                     "Read swap must refresh the inbox even when total unread is unchanged")
+        execute("UPDATE messages SET flagged = 1 - flagged")
+        sync.refresh(.automatic)
+        await sync.waitUntilIdle()
+        let flagSwap = try reader.fetchChangeSignature()
+        precondition(readSwap.flaggedCount == flagSwap.flaggedCount && inboxCounts == [1, 0, 0],
+                     "Flag swap must refresh the list even when total flagged is unchanged")
+        sync.refresh(.automatic)
+        await sync.waitUntilIdle()
+        precondition(inboxCounts.count == 3, "Repeated watcher events without a commit still skip reload")
     }
 
     private static func reconnectDuringRead(reader: EnvelopeIndexReader) async throws {

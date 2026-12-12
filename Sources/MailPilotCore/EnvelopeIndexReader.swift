@@ -13,6 +13,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         public let mailboxChecksum: Int64
         public let labelsCount: Int64
         public let labelsChecksum: Int64
+        // SQLite data_version is only comparable within the same connection.
+        fileprivate let connectionID: UUID
+        fileprivate let dataVersion: Int64
     }
 
     public struct PageCursor: Sendable {
@@ -86,6 +89,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
 
     private let dbLock = NSLock()
     private var pooledDB: OpaquePointer?
+    private var connectionID = UUID()
     private var pooledInode: UInt64?
 
     private let schemaLock = NSLock()
@@ -151,9 +155,18 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         throw MailAccessError.mailDirectoryNotFound
     }
 
-    /// Sub-millisecond aggregate signature used to skip redundant full list reloads on no-op WAL heartbeats.
+    /// Detect external commits even when messages exchange read or flagged states
+    /// and all aggregate counts stay equal. No-op watcher events still compare equal.
     public func fetchChangeSignature() throws -> ChangeSignature {
         try withReadOnlyDB { db in
+            // Sample before the aggregates: a concurrent commit can trigger a follow-up
+            // refresh, but is never attributed to an older snapshot.
+            let version = try prepareStatement("PRAGMA data_version;", on: db)
+            defer { sqlite3_finalize(version) }
+            guard try nextIndexRow(version, db) else {
+                throw MailAccessError.queryFailed(message: "未能读取邮件数据库版本")
+            }
+            let dataVersion = sqlite3_column_int64(version, 0)
             let cols = inspectColumns(db: db, table: "messages")
             let labelTable = inspectLabelTable(db: db)
             let deletedWhere = cols.contains("deleted") ? "WHERE COALESCE(deleted, 0) = 0" : ""
@@ -206,7 +219,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 flaggedCount: flaggedCount,
                 mailboxChecksum: mailboxChecksum,
                 labelsCount: labelsCount,
-                labelsChecksum: labelsChecksum
+                labelsChecksum: labelsChecksum,
+                connectionID: connectionID,
+                dataVersion: dataVersion
             )
         }
     }
@@ -912,6 +927,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             }
             throw MailAccessError.databaseOpenFailed(code: rc, message: msg)
         }
+        connectionID = UUID()
         sqlite3_busy_timeout(handle, 1500)
         return handle
     }
