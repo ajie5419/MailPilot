@@ -25,14 +25,6 @@ enum SearchDateRange: String, CaseIterable, Identifiable {
     }
 }
 
-enum SidebarSelection: Hashable {
-    case allInbox
-    case unread
-    case flagged
-    case smartTag(MailSmartTag)
-    case mailbox(Int64)
-}
-
 enum SettingsTab: String, CaseIterable, Identifiable {
     case ai = "AI 与订阅"
     case accounts = "邮箱账号"
@@ -97,55 +89,6 @@ enum DefaultsStore {
     }
 }
 
-struct BoundedLRUCache<Key: Hashable, Value> {
-    let capacity: Int
-    private(set) var values: [Key: Value] = [:]
-    private(set) var order: [Key] = []
-
-    init(capacity: Int) { self.capacity = capacity }
-
-    subscript(_ key: Key) -> Value? { values[key] }
-
-    mutating func get(_ key: Key) -> Value? {
-        guard let value = values[key] else { return nil }
-        if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
-        order.append(key)
-        return value
-    }
-
-    mutating func set(_ value: Value, forKey key: Key, promoteExisting: Bool = true) {
-        if let idx = order.firstIndex(of: key) {
-            if promoteExisting {
-                order.remove(at: idx)
-                order.append(key)
-            }
-        } else {
-            order.append(key)
-        }
-        values[key] = value
-        while order.count > capacity {
-            let evicted = order.removeFirst()
-            values.removeValue(forKey: evicted)
-        }
-    }
-
-    mutating func remove(_ key: Key) {
-        if values.removeValue(forKey: key) != nil {
-            order.removeAll { $0 == key }
-        }
-    }
-
-    mutating func removeAll() {
-        values.removeAll()
-        order.removeAll()
-    }
-
-    mutating func replace(values: [Key: Value], order: [Key]) {
-        self.values = values
-        self.order = order.filter { values[$0] != nil }
-    }
-}
-
 @MainActor
 final class AppViewModel: ObservableObject {
     // MARK: - Child Coordinators (isolated ObservableObjects for scoped SwiftUI updates)
@@ -178,7 +121,7 @@ final class AppViewModel: ObservableObject {
                 suppressAutoSelectFirstMessage = false
                 reloadGeneration &+= 1
                 reloadTask?.cancel()
-                snippetFetchTask?.cancel()
+                snippets.cancel()
                 currentPageLimit = 200
                 nextPageCursor = nil
                 hasMoreMessages = false
@@ -260,11 +203,14 @@ final class AppViewModel: ObservableObject {
     }
     @Published var groupedMailboxes: [AccountMailboxGroup] = []
     @Published var messages: [MailMessageSummary] = []
-    @Published var messageSnippets: [Int64: String] = [:]
+    private lazy var snippets = MessageSnippetStore(
+        fetch: { [bodyIndex] ids in await bodyIndex.fetchSnippets(for: ids, maxChars: 180) },
+        changed: { [weak self] in self?.objectWillChange.send() }
+    )
     @Published var currentPageLimit: Int = 200
 
     func snippet(for messageID: Int64) -> String? {
-        messageSnippets[messageID]
+        snippets[messageID]
     }
     @Published var hasMoreMessages: Bool = false
     @Published var selectedMessageIDs: Set<Int64> = [] {
@@ -433,12 +379,6 @@ final class AppViewModel: ObservableObject {
     var isFetchingAccounts = false
     var lastAccountsFetchAt: Date = .distantPast
 
-    private struct CachedRenderedBody: Sendable {
-        let body: ParsedMailBody
-        let attributedPlain: AttributedString
-        let hasRemoteResources: Bool
-    }
-
     private var bodyLoadTask: Task<Void, Never>?
     private var recipientsLoadTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
@@ -456,9 +396,6 @@ final class AppViewModel: ObservableObject {
     var suppressAutoSelectFirstMessage = false
     private var suppressFilterReload = false
     private var reloadGeneration: UInt64 = 0
-    private var snippetFetchTask: Task<Void, Never>?
-    private var snippetGeneration: UInt64 = 0
-    private var pendingSnippetRefreshIDs: Set<Int64> = []
     private var searchDebounceTask: Task<Void, Never>?
     var autoMarkReadTask: Task<Void, Never>?
     var autoMarkReadTargetID: Int64?
@@ -470,11 +407,10 @@ final class AppViewModel: ObservableObject {
     private var pendingForceRefresh = false
     private var lastKnownChangeSignature: EnvelopeIndexReader.ChangeSignature?
     private var cachedMessageTags: [Int64: [MailSmartTag]] = [:]
-    private var recentBodyCache = BoundedLRUCache<Int64, CachedRenderedBody>(capacity: 8)
+    private var bodyLoader = MessageBodyLoader()
     /// Keeps messages auto-marked as read during the current `.unread` session visible so reading never jumps away.
     var sessionKeptUnreadMessages: [Int64: MailMessageSummary] = [:]
 
-    private static let maxCacheableBodyBytes = 2 * 1024 * 1024
     private static let notificationsEnabledKey = "MailPilot.NotificationsEnabled.v1"
     private static let notchOTPEnabledKey = "MailPilot.NotchOTPEnabled.v1"
     private static let showMenuBarExtraKey = "MailPilot.ShowMenuBarExtra.v1"
@@ -525,13 +461,15 @@ final class AppViewModel: ObservableObject {
 
     private func wireCoordinators() {
         bodyIndex.onIndexedRowIDsUpdated = { [weak self] updatedIDs in
-            self?.handleIndexedRowIDsUpdated(updatedIDs)
+            self?.bodyLoader.invalidate(updatedIDs)
+            self?.snippets.indexed(updatedIDs)
         }
         bodyIndex.onIndexCleared = { [weak self] in
-            self?.invalidateAllSnippets()
+            self?.snippets.clear()
         }
         bodyIndex.onRowIDsDeleted = { [weak self] deletedIDs in
-            self?.removeSnippets(for: deletedIDs)
+            self?.bodyLoader.invalidate(deletedIDs)
+            self?.snippets.remove(deletedIDs)
         }
 
         ai.onShowToast = { [weak self] msg in
@@ -1290,7 +1228,11 @@ final class AppViewModel: ObservableObject {
             self.reader = discovered
             // Background sweeps must not hold the foreground reader's connection lock.
             self.indexingReader = EnvelopeIndexReader(mailVersionURL: discovered.mailVersionURL, databaseURL: discovered.databaseURL)
+            self.bodyLoadTask?.cancel()
+            self.bodyLoader = MessageBodyLoader()
+            self.snippets.clear()
             self.emlxParser = EmlxParser(mailRootURL: discovered.mailVersionURL)
+            if selectedMessageID != nil { loadSelectedMessageBody() }
             self.clearVerificationCodeCache()
             self.lastKnownChangeSignature = nil
             self.accessError = nil
@@ -1408,51 +1350,11 @@ final class AppViewModel: ObservableObject {
         let appending = cursor != nil
         if !appending { nextPageCursor = nil }
         isLoadingPage = true
-        let mailboxID: Int64?
-        let onlyInbox: Bool
-        let onlyUnread: Bool
-        let onlyFlagged: Bool
-        let filterTag: MailSmartTag?
-
-        switch sidebarSelection {
-        case .allInbox:
-            mailboxID = nil
-            onlyInbox = true
-            onlyUnread = false
-            onlyFlagged = false
-            filterTag = nil
-        case .unread:
-            mailboxID = nil
-            onlyInbox = true
-            onlyUnread = true
-            onlyFlagged = false
-            filterTag = nil
-        case .flagged:
-            mailboxID = nil
-            onlyInbox = false
-            onlyUnread = false
-            onlyFlagged = true
-            filterTag = nil
-        case .smartTag(let tag):
-            mailboxID = nil
-            onlyInbox = true
-            onlyUnread = false
-            onlyFlagged = false
-            filterTag = tag
-        case .mailbox(let id):
-            mailboxID = id
-            onlyInbox = false
-            onlyUnread = false
-            onlyFlagged = false
-            filterTag = nil
-        }
-
+        let request = MailListQuery(selection: sidebarSelection, query: searchQuery,
+                                    unreadOnly: filterUnreadOnly, attachmentsOnly: filterHasAttachments,
+                                    since: filterDateRange.cutoffDate, tags: tagSettings)
         let query = searchQuery
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveOnlyUnread = onlyUnread || filterUnreadOnly
-        let effectiveOnlyAttachments = filterHasAttachments
-        let effectiveSinceDate = filterDateRange.cutoffDate
-        let currentTagSettings = tagSettings
         let baseLimit = appending ? 200 : currentPageLimit
         let indexCoordinator = bodyIndex
         reloadGeneration &+= 1
@@ -1465,7 +1367,7 @@ final class AppViewModel: ObservableObject {
                 : nil
         )
         reloadTask?.cancel()
-        snippetFetchTask?.cancel()
+        snippets.cancel()
 
         reloadTask = Task { [weak self] in
             defer {
@@ -1479,46 +1381,15 @@ final class AppViewModel: ObservableObject {
                     : await indexCoordinator.searchRowIDs(query: trimmedQuery, limit: nil)
                 guard !Task.isCancelled, let self, self.reloadGeneration == generation else { return }
 
-                let fallbackAttachmentRowIDs: Set<Int64>? = effectiveOnlyAttachments
+                let fallbackAttachmentRowIDs: Set<Int64>? = request.attachmentsOnly
                     ? await indexCoordinator.fetchRowIDsWithAttachments()
                     : nil
                 guard !Task.isCancelled, self.reloadGeneration == generation else { return }
 
                 let (page, precomputedTags, pinnedFetchedMessage) = try await Self.runCancellableDetached(priority: .userInitiated) {
-                    try Task.checkCancellation()
-                    let preparedRules = MailTagClassifier.PreparedRules(settings: currentTagSettings)
-                    let tagPredicate: ((MailMessageSummary) -> Bool)? = filterTag.map { tag in
-                        { MailTagClassifier.classify($0, prepared: preparedRules).contains(tag) }
-                    }
-                    let result = try reader.fetchMessagePage(
-                        mailboxID: mailboxID,
-                        onlyInbox: onlyInbox,
-                        onlyUnread: effectiveOnlyUnread,
-                        onlyFlagged: onlyFlagged,
-                        onlyWithAttachments: effectiveOnlyAttachments,
-                        sinceDate: effectiveSinceDate,
-                        searchQuery: query,
-                        bodyHitIDs: bodyHitIDs,
-                        fallbackAttachmentRowIDs: fallbackAttachmentRowIDs,
-                        limit: baseLimit,
-                        after: cursor,
-                        predicate: tagPredicate
-                    )
-                    try Task.checkCancellation()
-                    var pinnedMsg: MailMessageSummary?
-                    if !appending, let pinnedIDToInclude, !result.messages.contains(where: { $0.id == pinnedIDToInclude }) {
-                        pinnedMsg = try? reader.fetchMessages(byRowIDs: [pinnedIDToInclude], onlyInbox: onlyInbox).first
-                    }
-                    try Task.checkCancellation()
-                    var tagMap: [Int64: [MailSmartTag]] = [:]
-                    tagMap.reserveCapacity(result.messages.count + (pinnedMsg == nil ? 0 : 1))
-                    for msg in result.messages {
-                        tagMap[msg.id] = MailTagClassifier.classify(msg, prepared: preparedRules)
-                    }
-                    if let pinnedMsg {
-                        tagMap[pinnedMsg.id] = MailTagClassifier.classify(pinnedMsg, prepared: preparedRules)
-                    }
-                    return (result, tagMap, pinnedMsg)
+                    try request.fetch(reader: reader, limit: baseLimit, after: cursor,
+                                      bodyHitIDs: bodyHitIDs, fallbackAttachmentRowIDs: fallbackAttachmentRowIDs,
+                                      pinnedIDToInclude: pinnedIDToInclude)
                 }
                 guard !Task.isCancelled, self.reloadGeneration == generation else { return }
 
@@ -1668,7 +1539,7 @@ final class AppViewModel: ObservableObject {
                 }
 
                 // Incrementally hydrate missing/pending snippets in the background without blocking list display.
-                self.refreshVisibleSnippets(for: filtered.map(\.id))
+                self.snippets.show(filtered.map(\.id))
 
                 if trimmedQuery.isEmpty && (messagesChanged || indexCoordinator.needsFullSweep) {
                     indexCoordinator.scheduleIndexing(
@@ -1697,113 +1568,6 @@ final class AppViewModel: ObservableObject {
                 self.statusText = "查询失败：\(error.localizedDescription)"
             }
         }
-    }
-
-    private func invalidateAllSnippets() {
-        snippetGeneration &+= 1
-        snippetFetchTask?.cancel()
-        snippetFetchTask = nil
-        pendingSnippetRefreshIDs.removeAll()
-        if !messageSnippets.isEmpty {
-            messageSnippets = [:]
-        }
-    }
-
-    private func removeSnippets(for rowIDs: [Int64]) {
-        guard !rowIDs.isEmpty else { return }
-        snippetGeneration &+= 1
-        snippetFetchTask?.cancel()
-        snippetFetchTask = nil
-        for id in rowIDs {
-            pendingSnippetRefreshIDs.remove(id)
-        }
-        if !messageSnippets.isEmpty {
-            var updated = messageSnippets
-            var changed = false
-            for id in rowIDs where updated.removeValue(forKey: id) != nil {
-                changed = true
-            }
-            if changed {
-                messageSnippets = updated
-            }
-        }
-        if !pendingSnippetRefreshIDs.isEmpty && !messages.isEmpty {
-            refreshVisibleSnippets(for: messages.map(\.id))
-        }
-    }
-
-    private func handleIndexedRowIDsUpdated(_ updatedIDs: [Int64]) {
-        guard !updatedIDs.isEmpty, !messages.isEmpty else { return }
-        let visibleSet = Set(messages.map(\.id))
-        var addedAny = false
-        for id in updatedIDs where visibleSet.contains(id) {
-            if pendingSnippetRefreshIDs.insert(id).inserted {
-                addedAny = true
-            }
-        }
-        guard addedAny || !pendingSnippetRefreshIDs.isEmpty else { return }
-        refreshVisibleSnippets(for: messages.map(\.id))
-    }
-
-    private func refreshVisibleSnippets(for visibleIDs: [Int64]) {
-        let visibleSet = Set(visibleIDs)
-        // Drop cached & pending snippet entries for rows no longer in the active list.
-        if messageSnippets.keys.contains(where: { !visibleSet.contains($0) }) {
-            messageSnippets = messageSnippets.filter { visibleSet.contains($0.key) }
-        }
-        if !pendingSnippetRefreshIDs.isEmpty {
-            pendingSnippetRefreshIDs = pendingSnippetRefreshIDs.intersection(visibleSet)
-        }
-
-        let pendingSnapshot = pendingSnippetRefreshIDs
-        let idsToFetch = visibleIDs.filter { pendingSnapshot.contains($0) || messageSnippets[$0] == nil }
-        guard !idsToFetch.isEmpty else { return }
-
-        let indexCoordinator = bodyIndex
-        snippetGeneration &+= 1
-        let gen = snippetGeneration
-        snippetFetchTask?.cancel()
-        snippetFetchTask = Task { [weak self] in
-            let rawSnippets = await indexCoordinator.fetchSnippets(for: idsToFetch, maxChars: 180)
-            guard !Task.isCancelled, let self, self.snippetGeneration == gen else { return }
-            let currentVisible = Set(self.messages.map(\.id))
-            var merged = self.messageSnippets
-            var changed = false
-            for id in idsToFetch {
-                self.pendingSnippetRefreshIDs.remove(id)
-                guard currentVisible.contains(id) else { continue }
-                if let raw = rawSnippets[id] {
-                    let cleaned = Self.cleanListSnippet(raw)
-                    if merged[id] != cleaned {
-                        merged[id] = cleaned
-                        changed = true
-                    }
-                }
-            }
-            if changed {
-                self.messageSnippets = merged
-            }
-        }
-    }
-
-    private static func cleanListSnippet(_ raw: String) -> String? {
-        var text = raw
-        // BodyIndexCoordinator appends attachment filenames using the unambiguous record separator "\n\u{001E}[附件] ".
-        if let range = text.range(of: "\n\u{001E}[附件] ") {
-            text = String(text[..<range.lowerBound])
-        } else if let range = text.range(of: "\u{001E}[附件] ") {
-            text = String(text[..<range.lowerBound])
-        }
-        let collapsed = text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !collapsed.isEmpty else { return nil }
-        if collapsed.count <= 120 {
-            return collapsed
-        }
-        return String(collapsed.prefix(120)) + "…"
     }
 
     func loadMoreMessages() {
@@ -1864,20 +1628,6 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Body Loading & LRU Cache
 
-    private func cachedBody(for id: Int64) -> CachedRenderedBody? {
-        recentBodyCache.get(id)
-    }
-
-    private func storeCachedBody(_ entry: CachedRenderedBody, for id: Int64) {
-        let body = entry.body
-        guard body.loadStatus == .ready else { return }
-        let approxBytes = body.plainText.utf8.count
-            + (body.rawHTML?.utf8.count ?? 0)
-            + body.attachments.reduce(0) { $0 + ($1.inlineData?.count ?? 0) }
-        guard approxBytes <= Self.maxCacheableBodyBytes else { return }
-        recentBodyCache.set(entry, forKey: id)
-    }
-
     private func loadSelectedMessageBody() {
         ai.resetForSelectedMessage(id: selectedMessageID)
         autoMarkReadTask?.cancel()
@@ -1907,39 +1657,17 @@ final class AppViewModel: ObservableObject {
                 self.selectedMessageRecipients = fetched
             }
         }
-        if let cached = cachedBody(for: id) {
-            selectedBody = cached.body
-            selectedBodyMessageID = id
-            selectedPlainAttributedText = cached.attributedPlain
-            selectedBodyHasRemoteResources = cached.hasRemoteResources
-            isLoadingBody = false
-        } else {
-            isLoadingBody = true
-            bodyLoadTask = Task { [weak self] in
-                do {
-                    let rendered = try await Self.runCancellableDetached(priority: .userInitiated) { () async throws -> CachedRenderedBody in
-                        try Task.checkCancellation()
-                        let parsed = await parser.loadBody(for: id)
-                        try Task.checkCancellation()
-                        let attrPlain = MailBodyPresentationHelper.linkify(parsed.plainText)
-                        let hasRemote = parsed.rawHTML.map { MailBodyPresentationHelper.containsRemoteResourceURL($0) } ?? false
-                        return CachedRenderedBody(body: parsed, attributedPlain: attrPlain, hasRemoteResources: hasRemote)
-                    }
-                    guard !Task.isCancelled, let self, self.selectedMessageID == id else { return }
-                    self.storeCachedBody(rendered, for: id)
-                    self.selectedBody = rendered.body
-                    self.selectedBodyMessageID = id
-                    self.selectedPlainAttributedText = rendered.attributedPlain
-                    self.selectedBodyHasRemoteResources = rendered.hasRemoteResources
-                    self.isLoadingBody = false
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if let self, self.selectedMessageID == id {
-                        self.isLoadingBody = false
-                    }
-                }
-            }
+        isLoadingBody = true
+        let loader = bodyLoader
+        bodyLoadTask = Task { [weak self] in
+            let rendered = await loader.load(id: id, parser: parser)
+            guard !Task.isCancelled, let self, self.selectedMessageID == id else { return }
+            self.isLoadingBody = false
+            guard let rendered else { return }
+            self.selectedBody = rendered.body
+            self.selectedBodyMessageID = id
+            self.selectedPlainAttributedText = rendered.attributedPlain
+            self.selectedBodyHasRemoteResources = rendered.hasRemoteResources
         }
 
         scheduleAutoMarkReadIfNeeded(for: id)

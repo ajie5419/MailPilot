@@ -26,6 +26,11 @@ swiftc \
   Sources/MailPilotCore/*.swift \
   Sources/MailPilotApp/ComposeDraftState.swift \
   Sources/MailPilotApp/ComposeCoordinator.swift \
+  Sources/MailPilotApp/BoundedLRUCache.swift \
+  Sources/MailPilotApp/AIResultCache.swift \
+  Sources/MailPilotApp/AIContentProcessor.swift \
+  Sources/MailPilotApp/MessageSnippetStore.swift \
+  Sources/MailPilotApp/MailListQuery.swift \
   Tests/StandaloneTestRunner.swift \
   Tests/ChatGPTTests.swift
 

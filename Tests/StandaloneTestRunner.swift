@@ -64,8 +64,74 @@ struct StandaloneTestRunner {
         }
     }
 
+    @MainActor
+    static func testSnippetLifetime() async {
+        var revision = 1
+        let store = MessageSnippetStore(fetch: { ids in
+            Dictionary(uniqueKeysWithValues: ids.map { ($0, "  row \($0) v\(revision)\n\u{001E}[附件] report.pdf") })
+        }, changed: {})
+        store.show([1])
+        store.show([2])
+        for _ in 0..<100 where store[2] == nil { await Task.yield() }
+        assertTrue(store[1] == nil, "cancelled list cannot repopulate previews")
+        assertEqual(store[2], "row 2 v1", "preview excludes attachment metadata")
+        revision = 2
+        store.indexed([2])
+        for _ in 0..<100 where store[2] == "row 2 v1" { await Task.yield() }
+        assertEqual(store[2], "row 2 v2", "index update refreshes visible preview")
+        store.remove([2])
+        assertTrue(store[2] == nil, "deleted preview removed")
+    }
+
+    static func testAIProcessingAndCache() async throws {
+        await testSnippetLifetime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("summary.json")
+        let cache = AIResultCache(fileURL: file, summaryLimit: 2, translationLimit: 1)
+        await cache.storeSummary("A", attachmentNames: ["report.pdf"], forKey: "a")
+        await cache.storeSummary("B", attachmentNames: [], forKey: "b")
+        assertEqual(await cache.summary("a")?.text, "A", "cache hit promotes A")
+        await cache.storeSummary("C", attachmentNames: [], forKey: "c")
+        await cache.storeTranslation("private translation", notice: nil, forKey: "t")
+        let reopened = AIResultCache(fileURL: file)
+        assertEqual(await reopened.summary("a")?.attachmentNames, ["report.pdf"], "summary survives reopen")
+        assertTrue(await reopened.summary("b") == nil, "evicted entry absent on disk")
+        assertTrue(!(try String(contentsOf: file, encoding: .utf8)).contains("private translation"), "translation stays in memory")
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for i in 0..<12 {
+                group.addTask { await reopened.storeSummary("reply \(i)", attachmentNames: [], forKey: "key\(i)") }
+            }
+            try await group.waitForAll()
+        }
+        let final = AIResultCache(fileURL: file)
+        for i in 0..<12 {
+            assertEqual(await final.summary("key\(i)")?.text, "reply \(i)", "concurrent writes retain every result")
+        }
+        let message = MailMessageSummary(id: 42, messageIDHeader: nil, subject: "通知 user@example.com",
+            senderAddress: "", senderName: "", dateReceived: Date(), isRead: true, isFlagged: false,
+            mailboxID: 1, mailboxName: "Work")
+        let body = ParsedMailBody(plainText: String(repeating: "中", count: 3798) + " 13812345678 " +
+            String(repeating: "文", count: 22000) + "\nhttps://example.com/track")
+        var config = AIConfig(chatGPTModel: "one")
+        let translation = await AIContentProcessor.prepareTranslation(message: message, body: body,
+            effectiveTarget: .auto, configSnapshot: config)
+        assertEqual(translation.target, .english, "auto target after cleanup")
+        assertTrue(translation.capped && translation.chunks.allSatisfy { $0.count <= 3800 }, "long translation bounded")
+        assertTrue(translation.subject.contains("[EMAIL]") && translation.chunks.contains { $0.contains("[PHONE]") },
+                   "mask tokens remain intact at chunk boundary")
+        let key = await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "a")
+        assertTrue(await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "b") != key, "account isolation")
+        config.chatGPTModel = "two"
+        assertTrue(await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "a") != key, "model isolation")
+        config.chatGPTModel = "one"
+        config.maskSensitiveData = false
+        assertTrue(await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "a") != key, "masking isolation")
+    }
+
     static func main() async throws {
         try await testForwardAndUndo()
+        try await testAIProcessingAndCache()
         // 1. Plain text .emlx + English OTP extraction
         let rfc822 = """
         From: GitHub <noreply@github.com>
@@ -595,6 +661,18 @@ struct StandaloneTestRunner {
             let nullPage = try pagedReader.fetchMessagePage(limit: 2, predicate: { $0.id <= 4 })
             let nullTail = try pagedReader.fetchMessagePage(limit: 2, after: nullPage.nextCursor)
             assertEqual(nullTail.messages.map(\.id), [2, 1], "resume inside NULL timestamp group")
+        }
+
+        do {
+            let request = MailListQuery(selection: .allInbox, query: "", unreadOnly: false,
+                                        attachmentsOnly: false, since: nil, tags: MailTagSettings())
+            let (first, tags, pin) = try request.fetch(reader: pagedReader, limit: 2, after: nil,
+                bodyHitIDs: [], fallbackAttachmentRowIDs: nil, pinnedIDToInclude: 1)
+            assertEqual(pin?.id, 1, "pinned message fetched outside page")
+            assertTrue(tags[1] != nil && first.messages.count == 2, "pin has tags without taking a page slot")
+            let (next, _, extra) = try request.fetch(reader: pagedReader, limit: 2, after: first.nextCursor,
+                bodyHitIDs: [], fallbackAttachmentRowIDs: nil, pinnedIDToInclude: 1)
+            assertTrue(extra == nil && Set(first.messages.map(\.id)).isDisjoint(with: next.messages.map(\.id)), "append does not re-fetch pin")
         }
 
         // 29. Low-memory indexing path: checks mtime before reading and skips unchanged .emlx
