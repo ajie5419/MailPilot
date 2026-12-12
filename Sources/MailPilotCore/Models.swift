@@ -329,6 +329,8 @@ public enum AIAuthMode: String, Codable, CaseIterable, Identifiable, Sendable {
 public struct AIConfig: Codable, Sendable, Equatable {
     public var authMode: AIAuthMode
     public var chatGPTModel: String?
+    /// Bound at dispatch only. Never restore a selected account from preferences.
+    public var expectedChatGPTAccountID: String? = nil
     public var baseURL: String
     public var apiKey: String
     public var model: String

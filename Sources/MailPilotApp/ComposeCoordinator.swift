@@ -30,6 +30,7 @@ final class ComposeCoordinator: ObservableObject {
     var onShowToast: ((String) -> Void)?
 
     private let aiService = AIService()
+    private var polishID = UUID()
     private var polishTask: Task<Void, Never>?
     private var attachmentTasks: [UUID: Task<Void, Never>] = [:]
     private var forwardSources: [UUID: (MailAttachment, Int64)] = [:]
@@ -892,6 +893,8 @@ final class ComposeCoordinator: ObservableObject {
         guard !draft.isSending, let configSnapshot = currentAIConfig?() else { return }
         polishTask?.cancel()
         let draftID = draft.id
+        let requestID = UUID()
+        polishID = requestID
         let baseRevision = draft.revision
         let currentBody = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let subject = draft.subject
@@ -917,7 +920,7 @@ final class ComposeCoordinator: ObservableObject {
                     userMessage: prompt,
                     onPartial: { [weak self] partial in
                         Task { @MainActor [weak self] in
-                            guard let self, self.draft.id == draftID, self.draft.isAIPolishing else { return }
+                            guard let self, self.polishID == requestID, self.draft.id == draftID, self.draft.isAIPolishing else { return }
                             self.draft.pendingAIPolish = partial
                         }
                     }
@@ -930,7 +933,7 @@ final class ComposeCoordinator: ObservableObject {
                     self.showBanner(.error, "AI 润色失败", detail: error.localizedDescription)
                 }
             }
-            if self.draft.id == draftID {
+            if !Task.isCancelled, self.polishID == requestID, self.draft.id == draftID {
                 self.draft.isAIPolishing = false
             }
         }

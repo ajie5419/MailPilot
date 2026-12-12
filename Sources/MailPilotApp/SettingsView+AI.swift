@@ -25,6 +25,10 @@ extension SettingsView {
             }
             .disabled(ai.isChatGPTSigningIn || ai.isChatGPTSigningOut || ai.isTestingChatGPT || ai.isAIThinking)
 
+            Text("切换服务、账号或密钥会清空当前 AI 对话和润色预览。使用云端服务时，后续请求涉及的邮件和附件内容会发送至该服务。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             // Active Mode Configuration Card
             settingsCard {
                 switch ai.aiConfig.authMode {

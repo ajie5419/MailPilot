@@ -127,9 +127,41 @@ struct StandaloneTestRunner {
         config.chatGPTModel = "one"
         config.maskSensitiveData = false
         assertTrue(await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "a") != key, "masking isolation")
+        config.authMode = .apiKey
+        let apiKey = await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "scope1")
+        assertTrue(await AIContentProcessor.cacheKey(message: message, body: body, config: config, accountID: "scope2") != apiKey,
+                   "API credential rotation isolates cached summaries")
+    }
+
+    @MainActor
+    static func testAISessionIsolation() throws {
+        let ai = AIAssistantController(config: AIConfig(), includeAttachments: false)
+        let compose = ComposeCoordinator()
+        ai.onSessionReset = { compose.discardPendingAIPolish() }
+        let first = ChatGPTAccount(id: "first", label: "A", signedIn: true, planEnabled: true)
+        ai.chatGPTAccount = first
+        let snapshot = ai.requestConfig
+        ai.aiMessages = [AIChatMessage(role: .user, content: "private")]
+        ai.aiInput = "unsent"
+        ai.inlineSummaryText = "summary"
+        ai.lastGeneratedDraft = "reply"
+        ai.crossMailQAMode = true
+        compose.draft.body = "original"
+        compose.draft.pendingAIPolish = "suggestion"
+        ai.chatGPTAccount = first
+        assertEqual(ai.aiMessages.count, 1, "refreshing same account retains conversation")
+        ai.chatGPTAccount = ChatGPTAccount(id: "second", label: "B", signedIn: true, planEnabled: true)
+        assertTrue(ai.aiMessages.isEmpty && ai.aiInput.isEmpty && ai.inlineSummaryText.isEmpty &&
+                   ai.lastGeneratedDraft == nil && !ai.crossMailQAMode, "account switch clears context")
+        assertTrue(compose.draft.pendingAIPolish == nil && compose.draft.body == "original", "reset keeps draft")
+        assertEqual(snapshot.expectedChatGPTAccountID, "first", "previous request pinned")
+        assertEqual(ai.requestConfig.expectedChatGPTAccountID, "second", "new request uses new account")
+        let decoded = try JSONDecoder().decode(AIConfig.self, from: JSONEncoder().encode(snapshot))
+        assertTrue(decoded.expectedChatGPTAccountID == nil, "request identity is never persisted")
     }
 
     static func main() async throws {
+        try await testAISessionIsolation()
         try await testForwardAndUndo()
         try await testAIProcessingAndCache()
         // 1. Plain text .emlx + English OTP extraction
