@@ -216,10 +216,19 @@ public actor BodySearchIndex {
     }
 
     public func allIndexedRowIDs() throws -> [Int64] {
+        try indexedRowIDs(before: nil, limit: -1)
+    }
+
+    /// Read one descending page for background pruning. A negative limit selects all rows.
+    public func indexedRowIDs(before cursor: Int64?, limit: Int) throws -> [Int64] {
         let db = try ensureOpen()
         var stmt: OpaquePointer?
-        try checkRead(sqlite3_prepare_v2(db, "SELECT row_id FROM indexed_rows;", -1, &stmt, nil), db: db)
+        let condition = cursor == nil ? "" : "WHERE row_id < ?"
+        let sql = "SELECT row_id FROM indexed_rows \(condition) ORDER BY row_id DESC LIMIT ?;"
+        try checkRead(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), db: db)
         defer { sqlite3_finalize(stmt) }
+        if let cursor { try checkRead(sqlite3_bind_int64(stmt, 1, cursor), db: db) }
+        try checkRead(sqlite3_bind_int64(stmt, cursor == nil ? 1 : 2, Int64(limit)), db: db)
         var ids: [Int64] = []
         while try nextRow(stmt, db: db) {
             ids.append(sqlite3_column_int64(stmt, 0))

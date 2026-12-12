@@ -75,6 +75,8 @@ enum PerformanceTests {
         let cachedSearch = elapsed(warm)
         try await concurrentReads(reader: reader, index: fts)
         try await indexRecovery(root: root)
+        try await continuousIndexing(root: root)
+        try await automaticIndexing(root: root)
 
         let report = """
         ### MailPilot synthetic performance (ms)
@@ -138,6 +140,114 @@ enum PerformanceTests {
         let after = try await index.allIndexedRowIDs()
         guard !coordinator.needsFullSweep, coordinator.errorMessage == nil, after == [1] else {
             throw Failure("Retry must prune only confirmed stale rows and finish the sweep")
+        }
+    }
+
+    @MainActor
+    private static func continuousIndexing(root: URL) async throws {
+        let mail = root.appendingPathComponent("continuous")
+        let folder = mail.appendingPathComponent("INBOX.mbox/Data/Messages")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = mail.appendingPathComponent("envelope.sqlite")
+        let reader = EnvelopeIndexReader(mailVersionURL: mail, databaseURL: url)
+        let parser = EmlxParser(mailRootURL: mail)
+        let index = BodySearchIndex(databaseURL: mail.appendingPathComponent("index.sqlite"))
+        let coordinator = BodyIndexCoordinator(index: index)
+        func write(_ id: Int, _ text: String, partial: Bool = false, offset: Double = 0) throws {
+            let file = folder.appendingPathComponent("\(id)" + (partial ? ".partial.emlx" : ".emlx"))
+            let body = "Content-Type: text/plain; charset=utf-8\r\n\r\n" + text
+            try Data("\(body.utf8.count)\n\(body)\n".utf8).write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1700000000 + offset)],
+                                                  ofItemAtPath: file.path)
+        }
+        func maintain() async {
+            coordinator.scheduleIndexing(visiblePriority: [], reader: reader, parser: parser, maintenance: true)
+            await coordinator.waitForCurrentSweep()
+        }
+        try execute(schema + """
+        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<205)
+        INSERT INTO messages SELECT i,i,1,1,1700000000,0,0,0,1 FROM ids;
+        """, at: url)
+        try write(205, "originalword")
+        try write(204, "partialword", partial: true)
+        try write(203, "removedword")
+        try write(1, "oldestword")
+        coordinator.connect(reader: reader, parser: parser)
+        await coordinator.waitForCurrentSweep()
+        guard coordinator.indexedBodyCount == 4, !coordinator.needsFullSweep else {
+            throw Failure("Initial scan should skip missing bodies and retain partial text")
+        }
+        try write(202, "delayedword")
+        try write(204, "completeword")
+        try write(205, "updatedword", offset: 0.25)
+        try write(1, "rotatedword", offset: 1)
+        try write(206, "newarrival")
+        try write(407, "lastarrival")
+        try execute("""
+        UPDATE messages SET deleted=1 WHERE ROWID=203;
+        WITH RECURSIVE ids(i) AS (SELECT 206 UNION ALL SELECT i+1 FROM ids WHERE i<407)
+        INSERT INTO messages SELECT i,i,1,1,1700000000,0,0,0,1 FROM ids;
+        """, at: url)
+        let first = try reader.fetchIndexableMessages(afterRowID: 205, limit: 200)
+        guard first.first?.id == 206, first.last?.id == 405 else { throw Failure("Arrival cursor skipped a page") }
+        await maintain()
+        guard await index.searchRowIDs(query: "delayedword") == [202],
+              await index.searchRowIDs(query: "completeword") == [204],
+              await index.searchRowIDs(query: "newarrival") == [206],
+              await index.searchRowIDs(query: "removedword").isEmpty else {
+            throw Failure("First pass must retry missing and partial bodies outside the history page and prune deletions")
+        }
+        await maintain()
+        await maintain()
+        guard await index.searchRowIDs(query: "lastarrival") == [407],
+              await index.searchRowIDs(query: "updatedword") == [205],
+              await index.searchRowIDs(query: "rotatedword") == [1],
+              await index.searchRowIDs(query: "originalword").isEmpty,
+              coordinator.indexedBodyCount == 6 else { throw Failure("Rolling history and subsecond updates") }
+
+        try execute("ALTER TABLE messages RENAME TO offline;", at: url)
+        await maintain()
+        guard coordinator.errorMessage != nil, try await index.allIndexedRowIDs().count == 6 else {
+            throw Failure("A failed maintenance read must preserve indexed content")
+        }
+        try execute("ALTER TABLE offline RENAME TO messages; DELETE FROM messages WHERE ROWID=1;", at: url)
+        await maintain()
+        guard coordinator.errorMessage == nil, coordinator.indexedBodyCount == 5 else {
+            throw Failure("Maintenance must recover and publish a prune-only count")
+        }
+    }
+
+    @MainActor
+    private static func automaticIndexing(root: URL) async throws {
+        let mail = root.appendingPathComponent("automatic")
+        let folder = mail.appendingPathComponent("INBOX.mbox/Data/Messages")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = mail.appendingPathComponent("envelope.sqlite")
+        try execute(schema + "INSERT INTO messages VALUES (1,1,1,1,1700000000,0,0,0,1);", at: url)
+        let reader = EnvelopeIndexReader(mailVersionURL: mail, databaseURL: url)
+        let parser = EmlxParser(mailRootURL: mail)
+        let index = BodySearchIndex(databaseURL: mail.appendingPathComponent("index.sqlite"))
+        let coordinator = BodyIndexCoordinator(index: index, maintenanceInterval: .milliseconds(30))
+        coordinator.connect(reader: reader, parser: parser)
+        await coordinator.waitForCurrentSweep()
+        guard !coordinator.needsFullSweep, coordinator.indexedBodyCount == 0 else {
+            throw Failure("Initial sweep of undownloaded body")
+        }
+        let text = "Content-Type: text/plain; charset=utf-8\r\n\r\nautomaticword"
+        try Data("\(text.utf8.count)\n\(text)\n".utf8).write(to: folder.appendingPathComponent("1.emlx"))
+        for _ in 0..<200 {
+            if coordinator.indexedBodyCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await index.searchRowIDs(query: "automaticword") == [1] else {
+            throw Failure("Idle mailbox should index delayed body without a UI or WAL event")
+        }
+        await withCheckedContinuation { continuation in
+            coordinator.clear { _ in continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        guard try await index.allIndexedRowIDs().isEmpty else {
+            throw Failure("Clearing the cache must stop the old maintenance loop")
         }
     }
 }

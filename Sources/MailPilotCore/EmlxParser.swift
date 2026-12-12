@@ -106,8 +106,10 @@ public actor EmlxParser {
         guard let filePath = locateEmlxPath(rowID: rowID) else {
             return .unavailable
         }
-        let mtime = Self.fileModificationTimestamp(atPath: filePath) ?? 0
-        if let cachedMTime, abs(cachedMTime - mtime) < 0.5 {
+        guard let timestamp = Self.fileModificationTimestamp(atPath: filePath) else { return .unavailable }
+        // Separate partial and complete versions even when Mail preserves the download timestamp.
+        let mtime = filePath.hasSuffix(".partial.emlx") ? -(abs(timestamp) + 1) : timestamp
+        if cachedMTime == mtime {
             return .unchanged
         }
         return autoreleasepool {

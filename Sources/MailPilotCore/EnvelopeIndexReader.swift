@@ -585,8 +585,14 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
         }
     }
 
-    public func fetchIndexableMessages(beforeRowID: Int64?, limit: Int = 200) throws -> [MailMessageSummary] {
-        try withReadOnlyDB { db in
+    /// Historical pages descend from beforeRowID. New arrivals advance from afterRowID
+    /// in ascending order so large imports cannot jump past an unprocessed page.
+    public func fetchIndexableMessages(
+        beforeRowID: Int64? = nil, afterRowID: Int64? = nil,
+        matching ids: [Int64]? = nil, limit: Int = 200
+    ) throws -> [MailMessageSummary] {
+        if ids?.isEmpty == true { return [] }
+        return try withReadOnlyDB { db in
             let schema = messageSchema(db: db)
             var conditions: [String] = []
             if schema.hasDeleted {
@@ -597,10 +603,16 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 conditions.append("m.ROWID < ?")
             }
 
+            if afterRowID != nil { conditions.append("m.ROWID > ?") }
+            if let ids {
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                conditions.append("m.ROWID IN (\(placeholders))")
+            }
+            let order = afterRowID == nil ? "DESC" : "ASC"
             let sql = """
             \(Self.messageSelectFrom(schema: schema))
             WHERE \(conditions.joined(separator: " AND "))
-            ORDER BY m.ROWID DESC
+            ORDER BY m.ROWID \(order)
             LIMIT ?;
             """
             let stmt = try prepareStatement(sql, on: db)
@@ -609,6 +621,14 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             var bindIdx: Int32 = 1
             if let beforeRowID {
                 try checkBinding(sqlite3_bind_int64(stmt, bindIdx, beforeRowID), db)
+                bindIdx += 1
+            }
+            if let afterRowID {
+                try checkBinding(sqlite3_bind_int64(stmt, bindIdx, afterRowID), db)
+                bindIdx += 1
+            }
+            for id in ids ?? [] {
+                try checkBinding(sqlite3_bind_int64(stmt, bindIdx, id), db)
                 bindIdx += 1
             }
             try checkBinding(sqlite3_bind_int(stmt, bindIdx, Int32(clamping: max(1, limit))), db)
