@@ -78,6 +78,9 @@ enum PerformanceTests {
         try await continuousIndexing(root: root)
         try await automaticIndexing(root: root)
 
+        try await changingHits(root: root)
+        let smallSearch = try await searchPages(root: root, size: 10_000)
+        let largeSearch = try await searchPages(root: root, size: 100_000)
         let report = """
         ### MailPilot synthetic performance (ms)
         | Workload | Elapsed |
@@ -85,6 +88,8 @@ enum PerformanceTests {
         | 50 pages / 10,000 messages | \(pagination) |
         | First FTS query / 2,000 hits | \(firstSearch) |
         | 20 cached queries / 200 hits each | \(cachedSearch) |
+        \(smallSearch)
+        \(largeSearch)
 
         """
         print(report)
@@ -93,6 +98,85 @@ enum PerformanceTests {
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: Data(report.utf8))
+        }
+    }
+
+    /// Time the actual list path: complete FTS results, inbox and metadata filtering,
+    /// date/ROWID pagination and hydration. Only deterministic results gate CI.
+    private static func searchPages(root: URL, size: Int) async throws -> String {
+        let url = root.appendingPathComponent("search-\(size).sqlite")
+        try execute(schema + """
+        INSERT INTO mailboxes VALUES (2, 'imap://BENCH/Archive');
+        INSERT INTO subjects VALUES (2, 'benchmarkword');
+        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<\(size))
+        INSERT INTO messages
+        SELECT i,i,CASE WHEN i%5=0 THEN 2 ELSE 1 END,1,1700000000+i/4,0,0,0,
+               CASE WHEN i%7=0 THEN 2 ELSE 1 END FROM ids;
+        """, at: url)
+        let reader = EnvelopeIndexReader(mailVersionURL: root, databaseURL: url)
+        let fts = BodySearchIndex(databaseURL: root.appendingPathComponent("search-fts-\(size).sqlite"))
+        for start in stride(from: 1, through: size, by: 1000) {
+            let rows = (start...min(size, start + 999)).map { i in
+                (rowID: Int64(i), subject: "Test", sender: "a", body: i % 2 == 0 ? "benchmarkword" : "other")
+            }
+            try await fts.upsertBatch(rows)
+        }
+        var expected: [Int64] = []
+        for id in stride(from: size, through: 1, by: -1) {
+            if id % 7 != 0 && (id % 2 == 0 || id % 5 == 0) { expected.append(Int64(id)) }
+        }
+        let start = ContinuousClock.now
+        var cursor: EnvelopeIndexReader.PageCursor?
+        var firstPage = ""
+        for pageNumber in 0..<20 {
+            let hits = await fts.searchRowIDs(query: "benchmarkword")
+            let page = try reader.fetchMessagePage(onlyInbox: true, searchQuery: "benchmarkword",
+                                                   bodyHitIDs: hits, limit: 200, after: cursor)
+            if pageNumber == 0 { firstPage = elapsed(start) }
+            let offset = pageNumber * 200
+            guard hits.count == size / 2, page.messages.map(\.id) == Array(expected[offset..<(offset + 200)]),
+                  page.hasMore, let next = page.nextCursor else {
+                throw Failure("Mixed subject/body inbox search mismatch at page \(pageNumber)")
+            }
+            cursor = next
+        }
+        return "| \(size) messages / first page | \(firstPage) |\n| \(size) messages / 20 pages total | \(elapsed(start)) |"
+    }
+
+    /// Reuse a cursor while the body index changes, including a replacement with the same hit count.
+    private static func changingHits(root: URL) async throws {
+        let url = root.appendingPathComponent("changing-hits.sqlite")
+        try execute(schema + """
+        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<600)
+        INSERT INTO messages SELECT i,i,1,1,CASE WHEN i>3 THEN 1700000000 END,0,0,0,1 FROM ids;
+        """, at: url)
+        let reader = EnvelopeIndexReader(mailVersionURL: root, databaseURL: url)
+        let index = BodySearchIndex(databaseURL: root.appendingPathComponent("changing-fts.sqlite"))
+        let rows = (1...600).map { i in
+            (rowID: Int64(i), subject: "Test", sender: "a", body: i % 2 == 0 ? "matchword" : "other")
+        }
+        try await index.upsertBatch(rows)
+        let original = await index.searchRowIDs(query: "matchword")
+        let first = try reader.fetchMessagePage(searchQuery: "matchword", bodyHitIDs: original, limit: 298)
+        guard first.messages.last?.id == 6, let cursor = first.nextCursor else {
+            throw Failure("Expected dated search cursor above null tail")
+        }
+        try await index.upsertBatch([(4, "Test", "a", "other"), (5, "Test", "a", "matchword")])
+        let changed = await index.searchRowIDs(query: "matchword")
+        let page = try reader.fetchMessagePage(searchQuery: "matchword", bodyHitIDs: changed, after: cursor)
+        let empty = try reader.fetchMessagePage(searchQuery: "matchword", bodyHitIDs: [], after: cursor)
+        let replay = try reader.fetchMessagePage(searchQuery: "matchword", bodyHitIDs: original, after: cursor)
+        let filtered = try reader.fetchMessagePage(
+            mailboxID: 1, onlyUnread: true, onlyWithAttachments: true,
+            sinceDate: Date(timeIntervalSince1970: 1699999999), searchQuery: "matchword",
+            bodyHitIDs: changed, fallbackAttachmentRowIDs: [2, 4, 5, 8], after: cursor
+        )
+        guard filtered.messages.map(\.id) == [5] else {
+            throw Failure("Attachment, mailbox and date filters must still bind around the search cursor")
+        }
+        guard original.count == changed.count, page.messages.map(\.id) == [5, 2],
+              empty.messages.isEmpty, replay.messages.map(\.id) == [4, 2] else {
+            throw Failure("A cursor must use the current hits across dated and undated passes")
         }
     }
 
@@ -108,9 +192,10 @@ enum PerformanceTests {
                 }
                 group.addTask {
                     let ids = await index.searchRowIDs(query: "keyword")
+                    let hits = Array(ids.dropFirst(i))
                     let page = try reader.fetchMessagePage(onlyInbox: true, searchQuery: "keyword",
-                                                           bodyHitIDs: ids, limit: 200)
-                    guard page.messages.count == 200, page.messages.first?.id == 2000 else {
+                                                           bodyHitIDs: hits, limit: 200)
+                    guard page.messages.count == 200, page.messages.first?.id == Int64(2000 - i) else {
                         throw Failure("Concurrent search crossed mailbox state")
                     }
                 }

@@ -18,6 +18,42 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
     public struct PageCursor: Sendable {
         fileprivate let timestamp: Double?
         fileprivate let rowID: Int64
+        fileprivate let bodyMatches: BodyMatches?
+    }
+
+    /// A cursor owns the lookup for its own result set. Array equality is constant time
+    /// when the FTS cache returns the same copy-on-write storage, and checks content otherwise.
+    fileprivate final class BodyMatches: Sendable {
+        let source: [Int64]
+        let ids: Set<Int64>
+
+        init(_ source: [Int64]) {
+            self.source = source
+            ids = Set(source)
+        }
+
+        /// The reader lock covers registration, both date passes and removal. SQLite
+        /// releases the retained context on removal, connection close or registration failure.
+        func install(on db: OpaquePointer) throws {
+            let flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY
+            let status = sqlite3_create_function_v2(
+                db, "mailpilot_body_hit", 1, flags, Unmanaged.passRetained(self).toOpaque(),
+                { context, _, values in
+                    guard let raw = sqlite3_user_data(context), let value = values?[0] else {
+                        sqlite3_result_int(context, 0)
+                        return
+                    }
+                    let matches = Unmanaged<BodyMatches>.fromOpaque(raw).takeUnretainedValue()
+                    sqlite3_result_int(context, matches.ids.contains(sqlite3_value_int64(value)) ? 1 : 0)
+                }, nil, nil,
+                { raw in
+                    if let raw { Unmanaged<BodyMatches>.fromOpaque(raw).release() }
+                }
+            )
+            guard status == SQLITE_OK else {
+                throw MailAccessError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+            }
+        }
     }
 
     public struct MessagePage: Sendable {
@@ -283,10 +319,23 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
     ) throws -> MessagePage {
         let pageSize = min(max(1, limit), Int(Int32.max) - 1)
         try Task.checkCancellation()
-        // One bound JSON array avoids SQLite's variable limit and keeps filtering and
-        // ordering in the native query. Swift tag predicates stream candidates until lookahead.
-        let bodyIDs = bodyHitIDs.isEmpty ? nil : String(decoding: try JSONEncoder().encode(bodyHitIDs), as: UTF8.self)
+        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches: BodyMatches?
+        if trimmedSearch.isEmpty || bodyHitIDs.isEmpty {
+            matches = nil
+        } else if let cached = after?.bodyMatches, cached.source == bodyHitIDs {
+            matches = cached
+        } else {
+            matches = BodyMatches(bodyHitIDs)
+        }
+        try Task.checkCancellation()
         return try withReadOnlyDB { db in
+            try matches?.install(on: db)
+            defer {
+                if matches != nil {
+                    sqlite3_create_function_v2(db, "mailpilot_body_hit", 1, SQLITE_UTF8, nil, nil, nil, nil, nil)
+                }
+            }
             let schema = messageSchema(db: db)
             let labelTable = inspectLabelTable(db: db)
             let attachmentMsgCol = onlyWithAttachments ? inspectAttachmentMessageColumn(db: db) : nil
@@ -323,10 +372,9 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                 conditions.append("COALESCE(\(schema.dateCol), 0) >= ?")
             }
 
-            let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedSearch.isEmpty {
-                let bodyClause = bodyIDs == nil ? "" : " OR m.ROWID IN (SELECT value FROM json_each(?))"
-                conditions.append("(COALESCE(s.subject, '') LIKE ? ESCAPE '!' OR COALESCE(a.address, '') LIKE ? ESCAPE '!' OR COALESCE(a.comment, '') LIKE ? ESCAPE '!'\(bodyClause))")
+                let bodyClause = matches == nil ? "" : "mailpilot_body_hit(m.ROWID) OR "
+                conditions.append("(\(bodyClause)COALESCE(s.subject, '') LIKE ? ESCAPE '!' OR COALESCE(a.address, '') LIKE ? ESCAPE '!' OR COALESCE(a.comment, '') LIKE ? ESCAPE '!')")
             }
             let fallback = onlyWithAttachments && attachmentMsgCol == nil ? fallbackAttachmentRowIDs : nil
             if fallback != nil {
@@ -380,10 +428,6 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                     }
                 }
                 let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                if !trimmedSearch.isEmpty, let bodyIDs {
-                    try checkBinding(sqlite3_bind_text(stmt, bindIdx, bodyIDs, -1, transient), db)
-                    bindIdx += 1
-                }
                 if let fallback {
                     let json = String(decoding: try JSONEncoder().encode(fallback), as: UTF8.self)
                     try checkBinding(sqlite3_bind_text(stmt, bindIdx, json, -1, transient), db)
@@ -409,7 +453,7 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
                     }
                     items.append(message)
                     let timestamp = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 5)
-                    cursor = PageCursor(timestamp: timestamp, rowID: message.id)
+                    cursor = PageCursor(timestamp: timestamp, rowID: message.id, bodyMatches: matches)
                 }
             }
             return MessagePage(messages: items, hasMore: false)
