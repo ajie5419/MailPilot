@@ -307,8 +307,8 @@ final class AppViewModel: ObservableObject {
     @Published var notificationsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: Self.notificationsEnabledKey)
-            if notificationsEnabled && !oldValue && !notchOTPEnabled {
-                seedInitialRowIDWatermark()
+            if notificationsEnabled != oldValue && !notchOTPEnabled {
+                restartIncomingMailChecks()
             }
         }
     }
@@ -317,8 +317,9 @@ final class AppViewModel: ObservableObject {
             UserDefaults.standard.set(notchOTPEnabled, forKey: Self.notchOTPEnabledKey)
             if !notchOTPEnabled {
                 NotchOTPController.shared.dismiss()
-            } else if !oldValue && !notificationsEnabled {
-                seedInitialRowIDWatermark()
+            }
+            if notchOTPEnabled != oldValue && !notificationsEnabled {
+                restartIncomingMailChecks()
             }
         }
     }
@@ -346,11 +347,7 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isLoadingPage = false
     var emlxParser: EmlxParser?
     let notificationManager = NotificationManager()
-    var lastSeenMaxRowID: Int64?
-    var hasSeededNotificationWatermark = false
-    var notifiedMessageIDs: Set<Int64> = []
-    var isCheckingIncomingNotifications = false
-    var needsFollowUpNotificationCheck = false
+    let incomingMail = NotificationCoordinator()
     var cachedAccountLookup: [String: CachedAccountMeta] = [:]
     var pendingRemovedIDs: Set<Int64> = []
     var pendingReadOverrides: [Int64: (isRead: Bool, token: UInt64)] = [:]
@@ -1229,7 +1226,7 @@ final class AppViewModel: ObservableObject {
             }
             self.isWatchingLive = true
             self.statusText = "已实时监听 \(discovered.mailVersionURL.lastPathComponent)"
-            seedInitialRowIDWatermark()
+            restartIncomingMailChecks()
             refreshNow()
         } catch let err as MailAccessError {
             self.accessError = err
@@ -1309,11 +1306,7 @@ final class AppViewModel: ObservableObject {
                 }
                 self.syncAccountsIfUnknownMailboxPresent(fetchedMailboxes)
                 self.reloadMessages()
-                if self.hasSeededNotificationWatermark {
-                    Task { [weak self] in
-                        await self?.checkAndNotifyIncomingMail()
-                    }
-                }
+                self.checkIncomingMail()
             } catch is CancellationError {
                 return
             } catch let err as MailAccessError {

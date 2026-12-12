@@ -227,9 +227,9 @@ extension AppViewModel {
         let token = beginReadOverride(rowID: message.id, isRead: nextState)
         updateLocalReadState(rowID: message.id, isRead: nextState)
         if !nextState {
-            // Keep `notifiedMessageIDs` marked so WAL echo does not double-fire a desktop banner,
+            // Suppress the manual unread change so WAL echo does not double-fire a desktop banner,
             // while surfacing the Notch OTP HUD immediately if this message carries a verification code.
-            notifiedMessageIDs.insert(message.id)
+            incomingMail.suppressManualUnread(message.id)
             surfaceNotchOTPForMarkedUnread(message)
         }
         Task { [weak self] in
@@ -293,9 +293,9 @@ extension AppViewModel {
             let token = beginReadOverride(rowID: msg.id, isRead: isRead)
             opTokens.append((id: msg.id, previousRead: msg.isRead, token: token))
             updateLocalReadState(rowID: msg.id, isRead: isRead)
-            if !isRead && targets.count <= 3 {
-                notifiedMessageIDs.insert(msg.id)
-                surfaceNotchOTPForMarkedUnread(msg)
+            if !isRead {
+                incomingMail.suppressManualUnread(msg.id)
+                if targets.count <= 3 { surfaceNotchOTPForMarkedUnread(msg) }
             }
         }
         Task { [weak self] in

@@ -8,133 +8,55 @@ import UserNotifications
 extension AppViewModel {
     // MARK: - Incoming Mail Watermark & Notifications
 
-    func seedInitialRowIDWatermark() {
-        guard let reader else { return }
-        hasSeededNotificationWatermark = false
-        notifiedMessageIDs.removeAll()
-        Task { [weak self] in
-            let seedResult: (maxID: Int64, recentUnreadIDs: [Int64])? = await Task.detached(priority: .utility) {
-                guard let maxID = try? reader.fetchMaxInboxRowID() else { return nil }
-                let lookbackStart = max(0, maxID - 200)
-                let existingUnread = (try? reader.fetchUnreadInboxMessages(afterRowID: lookbackStart, limit: 200)) ?? []
-                return (maxID, existingUnread.map(\.id))
-            }.value
-            guard let self else { return }
-            if let seedResult {
-                self.lastSeenMaxRowID = seedResult.maxID
-                self.notifiedMessageIDs = Set(seedResult.recentUnreadIDs)
-                self.hasSeededNotificationWatermark = true
-            }
+    func restartIncomingMailChecks() {
+        incomingMail.reset()
+        checkIncomingMail()
+    }
+
+    func checkIncomingMail() {
+        guard notificationsEnabled || notchOTPEnabled, let reader else { return }
+        incomingMail.check(reader) { [weak self] batch in
+            await self?.deliverIncomingMail(batch)
         }
     }
 
-    func checkAndNotifyIncomingMail() async {
-        guard (notificationsEnabled || notchOTPEnabled), let reader else { return }
-
-        // Prevent overlapping checks from firing duplicate notifications during WAL write bursts.
-        if isCheckingIncomingNotifications {
-            needsFollowUpNotificationCheck = true
-            return
+    private func deliverIncomingMail(_ batch: IncomingMailBatch) async {
+        let grouped = batch.count > 3
+        if grouped, notificationsEnabled, let latest = batch.latest {
+            notificationManager.notifyBatchSummary(count: batch.count, latest: latest)
         }
-        isCheckingIncomingNotifications = true
-        needsFollowUpNotificationCheck = false
-        defer {
-            isCheckingIncomingNotifications = false
-            if needsFollowUpNotificationCheck {
-                needsFollowUpNotificationCheck = false
-                Task { [weak self] in
-                    await self?.checkAndNotifyIncomingMail()
-                }
-            }
-        }
-
-        if !hasSeededNotificationWatermark || lastSeenMaxRowID == nil {
-            let seedResult: (maxID: Int64, recentUnreadIDs: [Int64])? = await Task.detached(priority: .utility) {
-                guard let maxID = try? reader.fetchMaxInboxRowID() else { return nil }
-                let lookbackStart = max(0, maxID - 200)
-                let existingUnread = (try? reader.fetchUnreadInboxMessages(afterRowID: lookbackStart, limit: 200)) ?? []
-                return (maxID, existingUnread.map(\.id))
-            }.value
-            if let seedResult {
-                lastSeenMaxRowID = seedResult.maxID
-                notifiedMessageIDs.formUnion(seedResult.recentUnreadIDs)
-                hasSeededNotificationWatermark = true
-            }
-            return
-        }
-
-        guard let watermark = lastSeenMaxRowID else { return }
-
-        // Look back behind `watermark` and deduplicate via `notifiedMessageIDs` so
-        // Gmail/IMAP messages whose `labels` row arrives slightly after a higher ROWID are never skipped.
-        let queryAfterRowID = max(0, watermark - 150)
-        let fetched: [MailMessageSummary]? = await Task.detached(priority: .userInitiated) {
-            try? reader.fetchUnreadInboxMessages(afterRowID: queryAfterRowID, limit: 200)
-        }.value
-        guard let fetched else { return }
-
-        let newlyArrived = fetched
-            .filter { !notifiedMessageIDs.contains($0.id) }
-            .sorted { $0.id < $1.id }
-        guard !newlyArrived.isEmpty else { return }
-
-        for msg in newlyArrived {
-            notifiedMessageIDs.insert(msg.id)
-        }
-        if let maxID = newlyArrived.map(\.id).max() {
-            lastSeenMaxRowID = max(watermark, maxID)
-        }
-        // Keep the deduplication set bounded while always covering recent ROWIDs.
-        if notifiedMessageIDs.count > 1000 {
-            let cutoff = (lastSeenMaxRowID ?? 0) - 500
-            notifiedMessageIDs = notifiedMessageIDs.filter { $0 >= cutoff }
-        }
-
-        if newlyArrived.count > 3, let latest = newlyArrived.last {
-            if notificationsEnabled {
-                notificationManager.notifyBatchSummary(count: newlyArrived.count, latest: latest)
-            }
-            if notchOTPEnabled {
-                // Even during a multi-mail sync burst, still surface a fresh OTP that just arrived.
-                let freshBurstWindow: TimeInterval = 3 * 60
-                for msg in newlyArrived.suffix(3) where Date().timeIntervalSince(msg.dateReceived) <= freshBurstWindow {
-                    let extraction = await extractIncomingVerificationCode(for: msg)
-                    if let code = extraction.code {
-                        recordIncomingVerificationCode(code, for: msg)
-                        NotchOTPController.shared.showVerificationCode(
-                            code: code,
-                            sender: msg.displaySender,
-                            subject: msg.subject,
-                            messageID: msg.id,
-                            receivedAt: msg.dateReceived
-                        )
-                    } else if extraction.needsBodyRetry {
-                        scheduleDelayedVerificationCodeRetry(for: msg)
-                    }
-                }
-            }
-            return
-        }
-
-        for msg in newlyArrived {
-            let extraction = await extractIncomingVerificationCode(for: msg)
+        var pending: [MailMessageSummary] = []
+        for message in batch.candidates {
+            guard !Task.isCancelled, !grouped || notchOTPEnabled else { return }
+            guard canDeliverIncomingMail(message.id) else { continue }
+            let extraction = await extractIncomingVerificationCode(for: message)
+            guard !Task.isCancelled else { return }
+            guard canDeliverIncomingMail(message.id) else { continue }
             if let code = extraction.code {
-                recordIncomingVerificationCode(code, for: msg)
-                if notchOTPEnabled {
-                    NotchOTPController.shared.showVerificationCode(
-                        code: code,
-                        sender: msg.displaySender,
-                        subject: msg.subject,
-                        messageID: msg.id,
-                        receivedAt: msg.dateReceived
-                    )
-                }
+                presentIncomingCode(code, for: message)
             } else if extraction.needsBodyRetry {
-                scheduleDelayedVerificationCodeRetry(for: msg)
+                pending.append(message)
             }
-            if notificationsEnabled {
-                notificationManager.notifyNewMail(message: msg, verificationCode: extraction.code)
+            if !grouped && notificationsEnabled {
+                notificationManager.notifyNewMail(message: message, verificationCode: extraction.code)
             }
+        }
+        if !pending.isEmpty { scheduleDelayedVerificationCodeRetry(for: pending) }
+    }
+
+    private func canDeliverIncomingMail(_ id: Int64) -> Bool {
+        guard !pendingRemovedIDs.contains(id) else { return false }
+        if let override = pendingReadOverrides[id] { return !override.isRead }
+        return messages.first(where: { $0.id == id })?.isRead != true
+    }
+
+    private func presentIncomingCode(_ code: String, for message: MailMessageSummary) {
+        recordIncomingVerificationCode(code, for: message)
+        if notchOTPEnabled {
+            NotchOTPController.shared.showVerificationCode(
+                code: code, sender: message.displaySender, subject: message.subject,
+                messageID: message.id, receivedAt: message.dateReceived
+            )
         }
     }
 
@@ -154,37 +76,28 @@ extension AppViewModel {
         return (nil, false)
     }
 
-    /// Retries `.emlx` body extraction asynchronously without blocking `checkAndNotifyIncomingMail`
-    /// when Mail.app writes the SQLite row before the IMAP body finishes hitting disk.
-    private func scheduleDelayedVerificationCodeRetry(for message: MailMessageSummary) {
+    /// One retry task per batch, even if many IMAP bodies have not reached disk yet.
+    private func scheduleDelayedVerificationCodeRetry(for batch: [MailMessageSummary]) {
         guard let parser = emlxParser else { return }
-        let rowID = message.id
+        let generation = incomingMail.generation
         Task { @MainActor [weak self] in
-            let delaysMs: [Int] = [800, 1400, 2200]
-            for delayMs in delaysMs {
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                guard let self, !Task.isCancelled else { return }
-                guard !self.pendingRemovedIDs.contains(rowID) else { return }
-                if self.pendingReadOverrides[rowID]?.isRead == true { return }
-                if let current = self.messages.first(where: { $0.id == rowID }), current.isRead { return }
-
-                let quick = await parser.loadVerificationCodeQuick(for: rowID)
-                if let code = quick.code, !code.isEmpty {
-                    self.recordIncomingVerificationCode(code, for: message)
-                    if self.notchOTPEnabled {
-                        NotchOTPController.shared.showVerificationCode(
-                            code: code,
-                            sender: message.displaySender,
-                            subject: message.subject,
-                            messageID: rowID,
-                            receivedAt: message.dateReceived
-                        )
+            var remaining = batch
+            for delayMs in [800, 1400, 2200] {
+                do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
+                guard let self, self.incomingMail.generation == generation else { return }
+                var retry: [MailMessageSummary] = []
+                for message in remaining where self.canDeliverIncomingMail(message.id) {
+                    let quick = await parser.loadVerificationCodeQuick(for: message.id)
+                    guard self.incomingMail.generation == generation else { return }
+                    guard self.canDeliverIncomingMail(message.id) else { continue }
+                    if let code = quick.code, !code.isEmpty {
+                        self.presentIncomingCode(code, for: message)
+                    } else if quick.loadStatus != .ready || quick.isPartial {
+                        retry.append(message)
                     }
-                    return
                 }
-                if quick.loadStatus == .ready && !quick.isPartial {
-                    return
-                }
+                if retry.isEmpty { return }
+                remaining = retry
             }
         }
     }
@@ -192,21 +105,14 @@ extension AppViewModel {
     /// Surfaces an OTP email in the Notch HUD when the user explicitly marks an OTP email unread.
     func surfaceNotchOTPForMarkedUnread(_ message: MailMessageSummary) {
         guard notchOTPEnabled else { return }
-        let rowID = message.id
+        let generation = incomingMail.generation
         Task { @MainActor [weak self] in
             guard let self else { return }
             let extraction = await self.extractIncomingVerificationCode(for: message)
-            guard let code = extraction.code, !code.isEmpty else { return }
-            guard !self.pendingRemovedIDs.contains(rowID) else { return }
-            if self.pendingReadOverrides[rowID]?.isRead == true { return }
-            self.recordIncomingVerificationCode(code, for: message)
-            NotchOTPController.shared.showVerificationCode(
-                code: code,
-                sender: message.displaySender,
-                subject: message.subject,
-                messageID: rowID,
-                receivedAt: message.dateReceived
-            )
+            guard let code = extraction.code, !code.isEmpty,
+                  self.notchOTPEnabled, self.incomingMail.generation == generation,
+                  self.canDeliverIncomingMail(message.id) else { return }
+            self.presentIncomingCode(code, for: message)
         }
     }
 

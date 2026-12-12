@@ -649,7 +649,10 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             """
             let stmt = try prepareStatement(sql, on: db)
             defer { sqlite3_finalize(stmt) }
-            return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
+            guard try nextIndexRow(stmt, db) else {
+                throw MailAccessError.queryFailed(message: "无法读取收件箱最新邮件编号")
+            }
+            return sqlite3_column_int64(stmt, 0)
         }
     }
 
@@ -676,11 +679,11 @@ public final class EnvelopeIndexReader: @unchecked Sendable {
             """
             let stmt = try prepareStatement(sql, on: db)
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int64(stmt, 1, afterRowID)
-            sqlite3_bind_int(stmt, 2, Int32(limit))
+            try checkBinding(sqlite3_bind_int64(stmt, 1, afterRowID), db)
+            try checkBinding(sqlite3_bind_int(stmt, 2, Int32(clamping: max(0, limit))), db)
 
             var items: [MailMessageSummary] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try nextIndexRow(stmt, db) {
                 items.append(hydrateMessageSummary(from: stmt))
             }
             return items

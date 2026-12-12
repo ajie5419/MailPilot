@@ -181,6 +181,7 @@ struct StandaloneTestRunner {
     }
 
     static func main() async throws {
+        await NotificationTests.run()
         try await testAISessionIsolation()
         try await testForwardAndUndo()
         try await testAIProcessingAndCache()
@@ -533,6 +534,7 @@ struct StandaloneTestRunner {
         assertEqual(gmailHydrated.map(\.id), [100], "fetchMessages(byRowIDs:onlyInbox:) keeps Gmail label-linked inbox mail")
         assertEqual(try labelReader.fetchMaxInboxRowID(), 100, "fetchMaxInboxRowID includes label-linked inbox mail")
         assertEqual(try labelReader.fetchUnreadInboxMessages(afterRowID: 50).map(\.id), [100], "fetchUnreadInboxMessages(afterRowID:) finds new Gmail mail")
+        await NotificationTests.testDelayedLabels(fixtureURL: dbTmpURL)
 
         // 21. Raw 8bit GB18030 email decodes cleanly without mojibake (F15)
         let gbEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
